@@ -23,6 +23,12 @@ pub enum NestedSetError {
         /// The key of the node it was to move next to.
         target: String,
     },
+    /// A node made by `create_root_in` isn't in the scope it was given: the scope doesn't name
+    /// the model's scope columns.
+    OutsideScope {
+        /// The model's name.
+        model: &'static str,
+    },
     /// An arrangement lists the same node twice.
     DuplicateKey {
         /// The model's name.
@@ -50,6 +56,10 @@ impl fmt::Display for NestedSetError {
             Self::MoveIntoOwnSubtree { model, key, target } => write!(
                 f,
                 "The `{model}` node `{key}` can't move next to `{target}`, which is the node itself or below it."
+            ),
+            Self::OutsideScope { model } => write!(
+                f,
+                "The new `{model}` root isn't in the scope it was created in: build the scope from the same columns as `{model}::scope`."
             ),
             Self::DuplicateKey { model, key } => {
                 write!(f, "The arrangement lists the `{model}` node `{key}` more than once.")

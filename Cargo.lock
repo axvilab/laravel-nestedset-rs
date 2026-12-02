@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-nestedset"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
  "futures",

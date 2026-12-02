@@ -649,6 +649,11 @@ pub trait NestedSet: Model {
 
     /// Creates a new root after the last tree of its scope.
     ///
+    /// The new row's scope is only known once it's in, so this locks the roots of the whole table
+    /// first: new roots anywhere in the table take turns. In a table with many trees that get new
+    /// roots often, such as one tree per comment thread, use
+    /// [`create_root_in`](Self::create_root_in), which locks only the one tree.
+    ///
     /// ```no_run
     /// # use laravel::model::{Column, model};
     /// # use laravel_nestedset::NestedSet;
@@ -680,6 +685,56 @@ pub trait NestedSet: Model {
         create: impl Into<CreateBuilder<Self>> + Send,
     ) -> impl Future<Output = laravel::Result<Self>> + Send {
         ops::create_root(create.into())
+    }
+
+    /// Creates a new root in the tree of `scope`, locking only that tree: new roots of other
+    /// trees don't wait for it. The scope's values fill the create, and the root goes after the
+    /// tree's last one, in one insert.
+    ///
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::{NestedSet, Scope};
+    /// # #[model]
+    /// # pub struct Comment {
+    /// #     pub id: i64,
+    /// #     pub thread_id: i64,
+    /// #     pub body: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Comment {
+    /// #     fn lft_column() -> Column<Self, i64> { Comment::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Comment::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Comment::parent_id }
+    /// #     fn scope(&self) -> Scope<Self> { Scope::new().by(Comment::thread_id, &self.thread_id) }
+    /// # }
+    /// # async fn example(thread_id: i64) -> laravel::Result<()> {
+    /// let comment = Comment::create_root_in(
+    ///     Scope::new().by(Comment::thread_id, &thread_id),
+    ///     Comment::create().body("First!"),
+    /// )
+    /// .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// On PostgreSQL the lock is per tree. MySQL and MariaDB can't lock a tree that has no rows
+    /// yet, so there new roots still take turns across the table, as with `create_root`, but for
+    /// a shorter time and without deadlocks between new trees.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NestedSetError::OutsideScope`](crate::NestedSetError) when `scope` isn't
+    /// built from the model's scope columns, so the new row would land outside it; nothing is
+    /// written then. Fails when a query fails.
+    fn create_root_in(
+        scope: Scope<Self>,
+        create: impl Into<CreateBuilder<Self>> + Send,
+    ) -> impl Future<Output = laravel::Result<Self>> + Send {
+        ops::create_root_in(scope, create.into())
     }
 
     /// Creates a new node as the last child of this one, and reloads this node. The child gets

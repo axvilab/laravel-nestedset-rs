@@ -61,29 +61,100 @@ pub(crate) async fn create_root<M: NestedSet>(create: CreateBuilder<M>) -> larav
             // The scope lives in the new row's columns, so the row goes in before its tree is
             // known. Roots of every tree take turns first, then the new root locks its own tree
             // and takes the bounds after the tree's last root.
-            lock_roots::<M>(tx).await?;
-            let node = with_depth(create.set(M::lft_column(), 0).set(M::rgt_column(), 0), 0).await?;
-            let scope = node.scope();
-            lock_tree::<M>(tx, &scope).await?;
-            // The last bound of a tree is its last root's: reading only roots uses the parent index.
-            let last = scope
-                .apply(__query::<M>())
-                .filter(M::where_root() & M::META.key.ne(node.node_key().clone()))
-                .max::<i64>(M::rgt_column())
-                .await?
-                .unwrap_or(0);
-            // A plain query: placing the new root isn't an update of it, so no hooks or events.
-            let values = Values::new()
-                .set(M::lft_column().name(), last + 1)
-                .set(M::rgt_column().name(), last + 2);
-            __query::<M>()
-                .filter(M::META.key.eq(node.node_key().clone()))
-                .update_values(untouched::<M>(values))
-                .await?;
-            changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
-            reload::<M>(node.node_key()).await
+            let named = take_named_roots_lock::<M>(tx).await?;
+            let result = place_new_root(tx, create).await;
+            release_named_roots_lock::<M>(tx, named).await?;
+            result
         })
         .await
+}
+
+async fn place_new_root<M: NestedSet>(tx: &mut AnyTransaction<'_>, create: CreateBuilder<M>) -> laravel::Result<M> {
+    lock_roots::<M>(tx).await?;
+    let node = with_depth(create.set(M::lft_column(), 0).set(M::rgt_column(), 0), 0).await?;
+    let scope = node.scope();
+    lock_tree::<M>(tx, &scope).await?;
+    // The last bound of a tree is its last root's: reading only roots uses the parent index.
+    let last = scope
+        .apply(__query::<M>())
+        .filter(M::where_root() & M::META.key.ne(node.node_key().clone()))
+        .max::<i64>(M::rgt_column())
+        .await?
+        .unwrap_or(0);
+    // A plain query: placing the new root isn't an update of it, so no hooks or events.
+    let values = Values::new()
+        .set(M::lft_column().name(), last + 1)
+        .set(M::rgt_column().name(), last + 2);
+    __query::<M>()
+        .filter(M::META.key.eq(node.node_key().clone()))
+        .update_values(untouched::<M>(values))
+        .await?;
+    changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
+    reload::<M>(node.node_key()).await
+}
+
+/// On MySQL and MariaDB, new roots take turns on a named lock: a tree without rows has nothing to
+/// lock, and two new trees would deadlock on the same gap of the index. Returns whether it took
+/// the lock. The lock goes with [`release_named_roots_lock`] before the transaction ends; the
+/// rows the transaction wrote stay locked until it commits, so the next one waits for them.
+async fn take_named_roots_lock<M: NestedSet>(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
+    if !matches!(tx.driver(), Driver::MySql | Driver::MariaDb) {
+        return Ok(false);
+    }
+    let name = format!("{}|roots", M::META.table);
+    let locked: Option<i64> = db::query!(tx, "SELECT GET_LOCK({name}, 30)").scalar().await?;
+    if locked != Some(1) {
+        return Err(laravel::Error::msg(format!(
+            "Timed out waiting for the lock on `{name}`."
+        )));
+    }
+    Ok(true)
+}
+
+async fn release_named_roots_lock<M: NestedSet>(tx: &mut AnyTransaction<'_>, taken: bool) -> laravel::Result<()> {
+    if taken {
+        let name = format!("{}|roots", M::META.table);
+        db::query!(tx, "SELECT RELEASE_LOCK({name})").select().await?;
+    }
+    Ok(())
+}
+
+/// Inserts a new root into the tree of `scope`, locking only that tree: one insert, with the
+/// bounds after the tree's last root.
+pub(crate) async fn create_root_in<M: NestedSet>(scope: Scope<M>, create: CreateBuilder<M>) -> laravel::Result<M> {
+    connection::<M>()?
+        .transaction(async |tx| {
+            let named = take_named_roots_lock::<M>(tx).await?;
+            let result = insert_root(tx, &scope, create).await;
+            release_named_roots_lock::<M>(tx, named).await?;
+            result
+        })
+        .await
+}
+
+async fn insert_root<M: NestedSet>(
+    tx: &mut AnyTransaction<'_>,
+    scope: &Scope<M>,
+    create: CreateBuilder<M>,
+) -> laravel::Result<M> {
+    lock_tree::<M>(tx, scope).await?;
+    let last = scope
+        .apply(__query::<M>())
+        .filter(M::where_root())
+        .lock_for_update()
+        .max::<i64>(M::rgt_column())
+        .await?
+        .unwrap_or(0);
+    let create = scope
+        .fill(create)
+        .set(M::lft_column(), last + 1)
+        .set(M::rgt_column(), last + 2);
+    let node = with_depth(create, 0).await?;
+    if node.scope().lock_name() != scope.lock_name() {
+        return Err(NestedSetError::OutsideScope { model: M::META.name }.into());
+    }
+    changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
+    Ok(node)
 }
 
 /// Inserts a new node next to `anchor`, and reloads `anchor`.

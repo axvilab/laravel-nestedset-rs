@@ -38,7 +38,7 @@ tree, so concurrent writers can't corrupt it.
 
 ```toml
 [dependencies]
-laravel-nestedset = "0.3"
+laravel-nestedset = "0.2"
 ```
 
 The package uses the database driver your application enables on `laravel-rust`: SQLite,
@@ -492,6 +492,22 @@ header.create_child(MenuItem::create().menu_id(1).title("Blog")).await?;
 ```
 
 A new child gets its parent's scope values, and a node can't move into another tree.
+
+When the scope of a new root is known up front, as with one tree per comment thread,
+`create_root_in` locks only that tree, so new roots of other trees don't wait for it:
+
+```rust
+let comment = Comment::create_root_in(
+    Scope::new().by(Comment::thread_id, &thread.id),
+    Comment::create().body("First!"),
+)
+.await?;
+```
+
+The scope's values fill the create, and the root goes after the tree's last one in one insert.
+`create_root`, which learns the scope from the new row, has to lock the roots of the whole table
+first. On MySQL and MariaDB, new roots take turns across the table either way, because a tree
+without rows has nothing to lock.
 Table-wide queries, such as `MenuItem::roots()` or `MenuItem::query()`, see every tree: filter
 them by the scope columns yourself.
 
@@ -577,7 +593,7 @@ Every write runs in a transaction on the model's connection and first locks the 
 | Database | Lock |
 | --- | --- |
 | PostgreSQL | `pg_advisory_xact_lock` on the table and scope values |
-| MySQL, MariaDB | The tree's root rows, `FOR UPDATE` |
+| MySQL, MariaDB | The tree's root rows, `FOR UPDATE`; new roots also take a named lock (`GET_LOCK`) |
 | SQLite | The database write lock, taken before any bound is read |
 
 The bounds of every node involved are read again under the lock, so a stale model in your hands
@@ -585,9 +601,9 @@ can't put a node in the wrong place. On PostgreSQL, writes to different trees of
 don't wait for each other. New roots and moves to root also take turns across the whole table,
 because a new root's tree is only known once its row is in.
 
-On MySQL, two roots created at the same moment in a table without any rows yet can hit a
-deadlock: the database rolls one of them back and returns the error, and the tree stays valid.
-Retry that create.
+On MySQL and MariaDB, new roots take turns on a named lock for the table, so new trees don't
+deadlock on the same gap of the index. The lock is released when the root is in; the rows stay
+locked until the commit, so the next root waits for them.
 
 The test suite runs concurrent writers on all three databases, and a property test runs random
 sequences of every operation, checking the tree after each step.

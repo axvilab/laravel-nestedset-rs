@@ -1,9 +1,9 @@
 mod support;
 
 use laravel::testing::prelude::*;
-use laravel_nestedset::NestedSet;
+use laravel_nestedset::{NestedSet, Scope};
 
-use crate::support::{Category, MenuItem, assert_valid, categories, create_tables, on_each_database};
+use crate::support::{Category, Folder, MenuItem, assert_valid, categories, create_tables, on_each_database};
 
 async fn builds_a_tree_with_valid_bounds(app: Application) -> laravel::Result<()> {
     app.scope(async || {
@@ -157,12 +157,150 @@ async fn concurrent_writes_keep_the_tree_valid(app: Application) -> laravel::Res
     .await
 }
 
+async fn create_root_in_numbers_each_tree_on_its_own(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let in_menu = |menu: i64| Scope::new().by(MenuItem::menu_id, &menu);
+
+        let header = MenuItem::create_root_in(in_menu(1), MenuItem::create().menu_id(1).title("Header")).await?;
+        let footer = MenuItem::create_root_in(in_menu(2), MenuItem::create().menu_id(2).title("Footer")).await?;
+        let extra = MenuItem::create_root_in(in_menu(1), MenuItem::create().menu_id(1).title("Extra")).await?;
+        assert_eq!((header.lft, header.rgt), (1, 2));
+        assert_eq!((footer.lft, footer.rgt), (1, 2), "each tree starts at 1");
+        assert_eq!((extra.lft, extra.rgt), (3, 4), "roots of one tree follow each other");
+        assert_eq!(extra.parent_id, None);
+
+        // The scope fills the create: a different value in the builder loses.
+        let filled = MenuItem::create_root_in(in_menu(5), MenuItem::create().menu_id(9).title("Filled")).await?;
+        assert_eq!((filled.menu_id, filled.lft), (5, 1));
+
+        let folder = Folder::create_root_in(Scope::new(), Folder::create().name("Docs")).await?;
+        assert_eq!((folder.lft, folder.rgt, folder.depth), (1, 2, 0));
+        Ok(())
+    })
+    .await
+}
+
+async fn create_root_in_refuses_a_scope_of_other_columns(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let error = MenuItem::create_root_in(Scope::new(), MenuItem::create().menu_id(3).title("Lost"))
+            .await
+            .expect_err("the scope names none of the model's scope columns");
+        assert!(error.to_string().contains("isn't in the scope"), "{error}");
+        assert_eq!(MenuItem::query().count().await?, 0, "nothing was written");
+        Ok(())
+    })
+    .await
+}
+
+/// Writers in one new tree, and in many new trees beside a tree that grows, all at once.
+async fn concurrent_create_root_in_keeps_every_tree_valid(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let in_menu = |menu: i64| Scope::new().by(MenuItem::menu_id, &menu);
+
+        let same_tree = (0..16).map(|index| {
+            MenuItem::create_root_in(in_menu(1), MenuItem::create().menu_id(1).title(format!("Root {index}")))
+        });
+        futures::future::try_join_all(same_tree).await?;
+
+        let header = MenuItem::create_root_in(in_menu(2), MenuItem::create().menu_id(2).title("Header")).await?;
+        let new_trees = (10..26)
+            .map(|menu| MenuItem::create_root_in(in_menu(menu), MenuItem::create().menu_id(menu).title("Thread")));
+        let children = (0..8).map(|index| {
+            let mut header = header.clone();
+            async move {
+                header
+                    .create_child(MenuItem::create().menu_id(2).title(format!("Child {index}")))
+                    .await
+            }
+        });
+        let (roots, children) = tokio::join!(
+            futures::future::try_join_all(new_trees),
+            futures::future::try_join_all(children)
+        );
+        assert_eq!((roots?.len(), children?.len()), (16, 8));
+
+        assert!(!MenuItem::check_tree().await?.is_broken());
+        for menu in [1, 2].into_iter().chain(10..26) {
+            let tree = MenuItem::query().filter(MenuItem::menu_id.eq(menu)).get().await?;
+            assert_valid(&tree);
+        }
+        let first = MenuItem::query().filter(MenuItem::menu_id.eq(1)).count().await?;
+        assert_eq!(first, 16);
+        Ok(())
+    })
+    .await
+}
+
+/// Inserts, moves, and deletes on different parts of one tree, all at once.
+async fn concurrent_moves_and_deletes_keep_the_tree_valid(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let mut shop = Category::create_root(Category::create().name("Shop")).await?;
+        let mut parents = Vec::new();
+        for index in 0..6 {
+            let mut parent = shop
+                .create_child(Category::create().name(format!("Parent {index}")))
+                .await?;
+            for leaf in 0..3 {
+                parent
+                    .create_child(Category::create().name(format!("Leaf {index}.{leaf}")))
+                    .await?;
+            }
+            parents.push(parent);
+        }
+        let leaves = |index: usize| async move {
+            let parent = Category::first_where(Category::name.eq(format!("Parent {index}")))
+                .await?
+                .unwrap();
+            parent.children().get().await
+        };
+
+        let mut work = Vec::new();
+        for index in 0..2 {
+            for leaf in leaves(index).await? {
+                let target = parents[5 - index].clone();
+                work.push(Box::pin(async move {
+                    let mut leaf = leaf;
+                    leaf.append_to(&target).await
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = laravel::Result<()>> + Send>,
+                    >);
+            }
+        }
+        for leaf in leaves(2).await? {
+            work.push(Box::pin(async move { leaf.delete_subtree().await.map(drop) }));
+        }
+        for parent in &parents[3..5] {
+            let mut parent = parent.clone();
+            work.push(Box::pin(async move {
+                parent.create_child(Category::create().name("New")).await.map(drop)
+            }));
+        }
+        futures::future::try_join_all(work).await?;
+
+        let all = Category::query().get().await?;
+        assert_valid(&all);
+        assert!(!Category::check_tree().await?.is_broken());
+        assert_eq!(all.len(), 1 + 6 + 18 - 3 + 2);
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     builds_a_tree_with_valid_bounds => "nestedset_builds",
     queries_descendants_ancestors_and_children => "nestedset_queries",
     keeps_scoped_trees_apart => "nestedset_scopes",
     a_child_of_a_deleted_node_fails => "nestedset_deleted",
     concurrent_writes_keep_the_tree_valid => "nestedset_concurrent",
+    create_root_in_numbers_each_tree_on_its_own => "nestedset_root_in",
+    create_root_in_refuses_a_scope_of_other_columns => "nestedset_root_in_scope",
+    concurrent_create_root_in_keeps_every_tree_valid => "nestedset_root_in_concurrent",
+    concurrent_moves_and_deletes_keep_the_tree_valid => "nestedset_mixed_concurrent",
 }
 
 /// The in-memory SQLite runs above use one connection. A file database with a pool lets writers
