@@ -23,6 +23,13 @@ pub enum NestedSetError {
         /// The key of the node it was to move next to.
         target: String,
     },
+    /// An arrangement lists the same node twice.
+    DuplicateKey {
+        /// The model's name.
+        model: &'static str,
+        /// The node's key.
+        key: String,
+    },
     /// A move would take a node into another tree of the table.
     ScopeMismatch {
         /// The model's name.
@@ -44,6 +51,9 @@ impl fmt::Display for NestedSetError {
                 f,
                 "The `{model}` node `{key}` can't move next to `{target}`, which is the node itself or below it."
             ),
+            Self::DuplicateKey { model, key } => {
+                write!(f, "The arrangement lists the `{model}` node `{key}` more than once.")
+            }
             Self::ScopeMismatch { model, key, target } => write!(
                 f,
                 "The `{model}` node `{key}` can't move next to `{target}`, which is in another tree."

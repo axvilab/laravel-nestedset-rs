@@ -16,18 +16,25 @@ tree, so concurrent writers can't corrupt it.
 - [Moving nodes](#moving-nodes)
 - [Deleting nodes](#deleting-nodes)
 - [Querying](#querying)
+  - [Tree conditions in any query](#tree-conditions-in-any-query)
+  - [By key, without loading the node](#by-key-without-loading-the-node)
+  - [Relatives of a whole list, without N+1](#relatives-of-a-whole-list-without-n1)
 - [Building a tree for JSON and templates](#building-a-tree-for-json-and-templates)
+- [Saving a drag-and-drop tree editor](#saving-a-drag-and-drop-tree-editor)
 - [Several trees in one table: site menus](#several-trees-in-one-table-site-menus)
+- [Storing the depth](#storing-the-depth)
 - [Checking and fixing a tree](#checking-and-fixing-a-tree)
 - [Concurrency](#concurrency)
+- [Performance](#performance)
 - [Nested set, adjacency list, or closure table?](#nested-set-adjacency-list-or-closure-table)
+- [Custom column names](#custom-column-names)
 - [Testing](#testing)
 
 ## Installation
 
 ```toml
 [dependencies]
-laravel-nestedset = "0.1"
+laravel-nestedset = "0.2"
 ```
 
 The package uses the database driver your application enables on `laravel-rust`: SQLite,
@@ -194,7 +201,7 @@ tablets.prev_siblings().get().await?;     // Phones, Laptops
 laptops.next_sibling().await?;            // Some(Tablets)
 laptops.prev_sibling().await?;            // Some(Phones)
 android.parent().await?;                  // Some(Phones)
-android.depth().await?;                   // 2
+android.depth().await?;                   // 2, or read from a depth column
 Category::roots().get().await?;           // Shop, Blog
 Category::leaves().get().await?;          // Android, iPhone, Laptops, Tablets, Blog
 
@@ -231,6 +238,74 @@ let mut ids = phones.descendants().pluck(Category::id).await?;
 ids.push(phones.id);
 let goods = Product::query().filter(Product::category_id.is_in(ids)).get().await?;
 ```
+
+### Tree conditions in any query
+
+Every relation is also a condition, so it combines with any other filter through `&`, `|`, and
+`!`:
+
+```rust
+let pro_phones = Category::query()
+    .filter(Category::where_descendant_of(&phones) & Category::name.contains("Pro"))
+    .get()
+    .await?;
+
+let shallow_leaves = Category::query()
+    .filter(Category::where_leaf() & !Category::where_descendant_of(&phones))
+    .get()
+    .await?;
+```
+
+| Condition | Matches |
+| --- | --- |
+| `where_descendant_of(&node)`, `where_descendant_or_self(&node)` | the subtree below `node`, without or with it |
+| `where_ancestor_of(&node)`, `where_ancestor_or_self(&node)` | the path above `node`, without or with it |
+| `where_child_of(&node)` | `node`'s direct children |
+| `where_root()`, `where_has_parent()` | roots, non-roots |
+| `where_leaf()`, `where_has_children()` | leaves, nodes with children |
+
+The conditions that take a node stay inside its tree in a [scoped table](#several-trees-in-one-table-site-menus).
+
+### By key, without loading the node
+
+When all you have is a key, such as a route parameter, skip loading the node yourself:
+
+```rust
+let breadcrumbs = Category::ancestors_of(id).await?;
+let subtree = Category::descendants_of(id).await?;
+let children = Category::children_of(id).await?;
+let menu = Category::subtree_of(id).await?; // a TreeNode: the node with its subtree nested
+```
+
+There are `_and_self_of` versions of the first two. Each reads the node by its primary key, then
+runs the relation's query, and fails with `NestedSetError::NodeNotFound` when there's no such
+node.
+
+### Relatives of a whole list, without N+1
+
+`with_ancestors` loads the breadcrumbs of every node in a list with one query, however long the
+list. That's what a page of search results needs:
+
+```rust
+use laravel_nestedset::LoadRelatives;
+
+let results = Category::query()
+    .filter(Category::name.contains(term))
+    .limit(20)
+    .get()
+    .await?
+    .with_ancestors()
+    .await?;
+
+for result in &results {
+    let path: Vec<&str> = result.ancestors.iter().map(|node| node.name.as_str()).collect();
+    println!("{} / {}", path.join(" / "), result.node.name);
+}
+```
+
+`with_descendants` does the same for subtrees, and gives each node as a nested
+[`TreeNode`](#building-a-tree-for-json-and-templates): two queries for every menu of a site,
+for example. Both serialize, with `ancestors` or `children` next to the model's fields.
 
 ## Building a tree for JSON and templates
 
@@ -272,6 +347,27 @@ Siblings keep the order of the list.
 let options = Category::query().scope(Category::default_order).get().await?.into_flat_tree();
 ```
 
+## Saving a drag-and-drop tree editor
+
+Tree editors on the frontend send the whole new arrangement as nested ids. `arrange` applies it
+in one transaction:
+
+```rust
+use laravel_nestedset::Arrangement;
+
+// [{"id": 1, "children": [{"id": 3}, {"id": 2}]}, {"id": 4}]
+let items: Vec<Arrangement<i64>> = serde_json::from_str(&body)?;
+Category::arrange(items).await?; // the listed nodes become roots, in this order
+
+menu.arrange_children(items).await?; // or below one node
+```
+
+An `Arrangement` deserializes from `{"id": .., "children": [..]}` or `{"key": .., ..}`, and
+you can build one in Rust with `Arrangement::new(id).children([...])`. Every listed node must be
+in one tree. Nodes the list leaves out keep their parent and come after the listed siblings, so
+an editor may send just the part it changed. A node listed twice, a missing node, or a node
+listed below itself fails the call, and nothing changes.
+
 ## Several trees in one table: site menus
 
 A scope splits a table into independent trees, such as menu items by `menu_id`. Each tree is
@@ -307,6 +403,36 @@ A new child gets its parent's scope values, and a node can't move into another t
 Table-wide queries, such as `MenuItem::roots()` or `MenuItem::query()`, see every tree: filter
 them by the scope columns yourself.
 
+## Storing the depth
+
+To filter by level, such as the top two levels of a menu, store each node's depth. Add the column
+and return it from `depth_column`:
+
+```rust
+table.nested_set();
+table.nested_set_depth(); // `depth`, default 0, indexed
+```
+
+```rust
+impl NestedSet for Category {
+    // lft_column, rgt_column, and parent_column, as above.
+
+    fn depth_column() -> Option<Column<Self, i64>> {
+        Some(Category::depth)
+    }
+}
+
+let top_two_levels = Category::query()
+    .filter(Category::depth.le(1))
+    .scope(Category::default_order)
+    .get()
+    .await?;
+```
+
+Every create and move keeps the column current, `node.depth()` reads it without a query, and
+`check_tree` and `fix_tree` check and repair it. On a table that already has rows, run
+`fix_tree` once after adding the column.
+
 ## Checking and fixing a tree
 
 `check_tree` checks every tree in the table and names the broken nodes:
@@ -327,6 +453,25 @@ it changed:
 ```rust
 let changed = Category::fix_tree().await?;
 ```
+
+From the console, register the models with the service provider:
+
+```rust
+use laravel_nestedset::NestedSetServiceProvider;
+
+Application::configure().with_providers(|providers| {
+    providers.add(NestedSetServiceProvider::new().model::<Category>().model::<MenuItem>());
+});
+```
+
+```shell
+laravel nestedset:check             # every registered table; exits with 1 when one is broken
+laravel nestedset:check categories  # one table
+laravel nestedset:fix categories    # rebuild its bounds from parent_id
+```
+
+`nestedset:check` in a scheduled task or a deploy script catches a tree that someone broke with
+plain SQL.
 
 Siblings keep their current order. A node whose parent is gone, or that sits in a `parent_id`
 cycle, becomes a root. The same call turns an existing `parent_id` table into a nested set: add
@@ -354,6 +499,24 @@ Retry that create.
 
 The test suite runs concurrent writers on all three databases, and a property test runs random
 sequences of every operation, checking the tree after each step.
+
+## Performance
+
+Criterion benchmarks on trees with ten children per node (`cargo bench`), on SQLite in Docker on
+a developer machine. Your numbers will differ; the proportions are what matter.
+
+| Operation | 10,000 nodes | 100,000 nodes |
+| --- | --- | --- |
+| `children` | 0.12 ms | 0.12 ms |
+| `descendants().count()` of a tenth of the tree | 0.38 ms | 3.9 ms |
+| `ancestors` of a leaf | 0.59 ms | 6.3 ms |
+| `create_child` in the middle of the tree | 9.2 ms | 68 ms |
+| Move a 111-node subtree across the tree | 15 ms | 141 ms |
+| `check_tree` | 26 ms | 251 ms |
+| `fix_tree` on a table with only `parent_id` | 0.29 s | 2.6 s |
+
+Reads stay fast as the tree grows. Writes in the middle shift the bounds of every node to their
+right, about half the table here, in one `UPDATE`: the price a nested set pays for its reads.
 
 ## Nested set, adjacency list, or closure table?
 
@@ -385,9 +548,6 @@ pub struct Category {
     pub parent_id: Option<i64>,
 }
 ```
-
-Not there yet: rebuilding existing nodes from a nested list, and eager loading `ancestors` or
-`descendants` as relations.
 
 ## Testing
 

@@ -55,12 +55,21 @@
 //! - deleting a subtree: [`delete_subtree`](NestedSet::delete_subtree);
 //! - queries: [`descendants`](NestedSet::descendants), [`ancestors`](NestedSet::ancestors),
 //!   [`siblings`](NestedSet::siblings), [`children`](NestedSet::children), and more;
-//! - repairs: [`check_tree`](NestedSet::check_tree) and [`fix_tree`](NestedSet::fix_tree).
+//! - conditions for any query: [`where_descendant_of`](NestedSet::where_descendant_of),
+//!   [`where_ancestor_of`](NestedSet::where_ancestor_of), and more;
+//! - loading by key: [`ancestors_of`](NestedSet::ancestors_of),
+//!   [`subtree_of`](NestedSet::subtree_of), and more;
+//! - drag-and-drop saves: [`arrange`](NestedSet::arrange) from nested [`Arrangement`]s;
+//! - repairs: [`check_tree`](NestedSet::check_tree) and [`fix_tree`](NestedSet::fix_tree), also
+//!   from the console through [`NestedSetServiceProvider`].
+//!
+//! [`LoadRelatives`] loads the ancestors or subtrees of a whole list with one query.
 //!
 //! [`IntoTree::into_tree`] nests a query's result into [`TreeNode`]s for JSON and templates, and
 //! [`Scope`] keeps several trees in one table. Every write locks its tree, so concurrent writers
 //! take turns. See the [README](https://github.com/axvilab/laravel-nestedset-rs) for the guide.
 
+mod arrange;
 mod check;
 mod commands;
 mod error;
@@ -71,6 +80,7 @@ mod schema;
 mod scope;
 mod tree;
 
+pub use crate::arrange::Arrangement;
 pub use crate::check::TreeReport;
 pub use crate::commands::NestedSetServiceProvider;
 pub use crate::error::NestedSetError;

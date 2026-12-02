@@ -61,7 +61,7 @@ pub(crate) async fn create_root<M: NestedSet>(create: CreateBuilder<M>) -> larav
             // known. Roots of every tree take turns first, then the new root locks its own tree
             // and takes the bounds after the tree's last root.
             lock_roots::<M>(tx).await?;
-            let node = create.set(M::lft_column(), 0).set(M::rgt_column(), 0).await?;
+            let node = with_depth(create.set(M::lft_column(), 0).set(M::rgt_column(), 0), 0).await?;
             let scope = node.scope();
             lock_tree::<M>(tx, &scope).await?;
             let last = scope
@@ -105,13 +105,14 @@ where
                 NewPlace::Before => (fresh.lft(), fresh.parent_key().cloned()),
                 NewPlace::After => (fresh.rgt() + 1, fresh.parent_key().cloned()),
             };
+            let depth = stored_depth(&fresh) + i64::from(matches!(place, NewPlace::FirstChild | NewPlace::LastChild));
             shift::<M>(tx.driver(), &scope, position, 2).await?;
-            let node = scope
+            let create = scope
                 .fill(create)
                 .set(M::lft_column(), position)
                 .set(M::rgt_column(), position + 1)
-                .set(M::parent_column(), parent)
-                .await?;
+                .set(M::parent_column(), parent);
+            let node = with_depth(create, depth).await?;
             let fresh = reload::<M>(&key).await?;
             Ok((node, fresh))
         })
@@ -148,10 +149,10 @@ where
             let fresh = reload::<M>(&key).await?;
             let (lft, rgt) = (fresh.lft(), fresh.rgt());
 
-            let (position, parent) = match &target_key {
+            let (position, parent, depth) = match &target_key {
                 None => {
                     let last = scope.apply(__query::<M>()).max::<i64>(M::rgt_column()).await?;
-                    (last.unwrap_or(0) + 1, None)
+                    (last.unwrap_or(0) + 1, None, 0)
                 }
                 Some(target_key) => {
                     let target = reload::<M>(target_key).await?;
@@ -163,11 +164,12 @@ where
                         }
                         .into());
                     }
+                    let depth = stored_depth(&target);
                     match place {
-                        Place::FirstChild => (target.lft() + 1, Some(target_key.clone())),
-                        Place::LastChild => (target.rgt(), Some(target_key.clone())),
-                        Place::Before => (target.lft(), target.parent_key().cloned()),
-                        Place::After | Place::Root => (target.rgt() + 1, target.parent_key().cloned()),
+                        Place::FirstChild => (target.lft() + 1, Some(target_key.clone()), depth + 1),
+                        Place::LastChild => (target.rgt(), Some(target_key.clone()), depth + 1),
+                        Place::Before => (target.lft(), target.parent_key().cloned(), depth),
+                        Place::After | Place::Root => (target.rgt() + 1, target.parent_key().cloned(), depth),
                     }
                 }
             };
@@ -182,7 +184,20 @@ where
                     .update_values(untouched::<M>(Values::new().set(name, parent)))
                     .await?;
             }
-            reload::<M>(&key).await
+            let moved = reload::<M>(&key).await?;
+            let shift = depth - stored_depth(&fresh);
+            if let Some(column) = M::depth_column()
+                && shift != 0
+            {
+                let name = column.name();
+                scope
+                    .apply(__query::<M>())
+                    .filter(M::lft_column().between(moved.lft(), moved.rgt()))
+                    .update_values(untouched::<M>(Values::new().set(name, col(name) + shift)))
+                    .await?;
+                return reload::<M>(&key).await;
+            }
+            Ok(moved)
         })
         .await?;
     *node = fresh;
@@ -263,6 +278,19 @@ async fn shift<M: NestedSet>(driver: Driver, scope: &Scope<M>, position: i64, am
         .update_values(untouched::<M>(values))
         .await?;
     Ok(())
+}
+
+/// The node's stored depth, `0` when the model has no depth column.
+fn stored_depth<M: NestedSet>(node: &M) -> i64 {
+    M::depth_column().map_or(0, |column| *column.get(node))
+}
+
+/// Sets the depth column of a create, when the model has one.
+fn with_depth<M: NestedSet>(create: CreateBuilder<M>, depth: i64) -> CreateBuilder<M> {
+    match M::depth_column() {
+        Some(column) => create.set(column, depth),
+        None => create,
+    }
 }
 
 /// Keeps `updated_at` as it is: moving bounds doesn't change the rows' content.

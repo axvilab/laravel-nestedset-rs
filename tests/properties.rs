@@ -5,7 +5,7 @@ use laravel_nestedset::NestedSet;
 use proptest::prelude::*;
 use proptest::sample::Index;
 
-use crate::support::{Category, app, assert_valid, create_tables};
+use crate::support::{Folder, app, assert_valid, create_tables};
 
 /// One random operation on the nodes the table holds when it runs.
 #[derive(Debug, Clone)]
@@ -40,23 +40,23 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 /// Whether moving `node` next to or into `target` must fail: `target` is `node` or below it.
-fn inside(target: &Category, node: &Category) -> bool {
+fn inside(target: &Folder, node: &Folder) -> bool {
     target.lft >= node.lft && target.lft <= node.rgt
 }
 
 async fn apply(op: &Op, step: usize) -> laravel::Result<()> {
-    let nodes = Category::query().get().await?;
+    let nodes = Folder::query().get().await?;
     let name = format!("Node {step}");
     if nodes.is_empty() {
-        Category::create_root(Category::create().name(name)).await?;
+        Folder::create_root(Folder::create().name(name)).await?;
         return Ok(());
     }
     let pick = |index: &Index| nodes[index.index(nodes.len())].clone();
     match op {
-        Op::CreateRoot => drop(Category::create_root(Category::create().name(name)).await?),
-        Op::CreateChild(a) => drop(pick(a).create_child(Category::create().name(name)).await?),
-        Op::CreateFirstChild(a) => drop(pick(a).create_first_child(Category::create().name(name)).await?),
-        Op::CreateAfter(a) => drop(pick(a).create_after(Category::create().name(name)).await?),
+        Op::CreateRoot => drop(Folder::create_root(Folder::create().name(name)).await?),
+        Op::CreateChild(a) => drop(pick(a).create_child(Folder::create().name(name)).await?),
+        Op::CreateFirstChild(a) => drop(pick(a).create_first_child(Folder::create().name(name)).await?),
+        Op::CreateAfter(a) => drop(pick(a).create_after(Folder::create().name(name)).await?),
         Op::AppendTo(a, b) | Op::InsertBefore(a, b) | Op::InsertAfter(a, b) => {
             let (mut node, target) = (pick(a), pick(b));
             let result = match op {
@@ -82,11 +82,20 @@ async fn run(ops: Vec<Op>) -> laravel::Result<()> {
             create_tables().await?;
             for (step, op) in ops.iter().enumerate() {
                 apply(op, step).await?;
-                let nodes = Category::query().get().await?;
+                let nodes = Folder::query().get().await?;
                 assert_valid(&nodes);
-                let report = Category::check_tree().await?;
+                for node in &nodes {
+                    let depth = Folder::query().filter(Folder::where_ancestor_of(node)).count().await?;
+                    assert_eq!(
+                        u64::try_from(node.depth).unwrap(),
+                        depth,
+                        "the depth of {} after {op:?}",
+                        node.name
+                    );
+                }
+                let report = Folder::check_tree().await?;
                 assert!(!report.is_broken(), "after {op:?}: {report:?}");
-                assert_eq!(Category::fix_tree().await?, 0, "after {op:?} the tree needs no fixing");
+                assert_eq!(Folder::fix_tree().await?, 0, "after {op:?} the tree needs no fixing");
             }
             Ok(())
         })

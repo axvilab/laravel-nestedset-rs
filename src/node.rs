@@ -5,6 +5,7 @@ use std::future::Future;
 use laravel::db::{Builder, Condition, IntoExpr, col};
 use laravel::model::{__query, Column, CreateBuilder, Model};
 
+use crate::arrange::{self, Arrangement};
 use crate::check::{self, TreeReport};
 use crate::ops::{self, NewPlace, Place};
 use crate::scope::Scope;
@@ -55,6 +56,16 @@ pub trait NestedSet: Model {
     /// The parent key column, `parent_id` by
     /// [`nested_set`](crate::NestedSetBlueprint::nested_set). Roots hold `NULL`.
     fn parent_column() -> Column<Self, Option<Self::Key>>;
+
+    /// An optional column that stores each node's depth: `0` for roots, `1` for their children,
+    /// and so on. When the model has one, every write keeps it current,
+    /// [`depth`](Self::depth) reads it without a query, and a query can filter by level:
+    /// `Category::query().filter(Category::depth.eq(1))`. Add it with
+    /// [`nested_set_depth`](crate::NestedSetBlueprint::nested_set_depth). `None` by default.
+    #[must_use]
+    fn depth_column() -> Option<Column<Self, i64>> {
+        None
+    }
 
     /// The columns that separate trees in one table, such as a menu's items by `menu_id`. The
     /// whole table by default.
@@ -394,13 +405,21 @@ pub trait NestedSet: Model {
         }
     }
 
-    /// The node's depth: `0` for a root, `1` for its children, and so on. One `count` query.
+    /// The node's depth: `0` for a root, `1` for its children, and so on. Read from the
+    /// [`depth_column`](Self::depth_column) when the model has one, or one `count` query.
     ///
     /// # Errors
     ///
     /// Fails when the query fails.
     fn depth(&self) -> impl Future<Output = laravel::Result<u64>> + Send {
-        self.ancestors().count()
+        let stored = Self::depth_column().map(|column| u64::try_from(*column.get(self)).unwrap_or(0));
+        let count = self.ancestors().count();
+        async move {
+            match stored {
+                Some(depth) => Ok(depth),
+                None => count.await,
+            }
+        }
     }
 
     /// The other nodes with the same parent, in tree order. For a root, the other roots of its
@@ -761,6 +780,74 @@ pub trait NestedSet: Model {
     /// Fails when this node no longer exists or a query fails.
     fn delete_subtree(self) -> impl Future<Output = laravel::Result<u64>> + Send {
         async move { ops::delete_subtree(&self).await }
+    }
+
+    /// Rearranges a tree the way `items` lists it: the listed nodes become roots, in the listed
+    /// order, with the listed children below them. Made for saving a drag-and-drop tree editor:
+    ///
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::NestedSet;
+    /// # #[model]
+    /// # pub struct Category {
+    /// #     pub id: i64,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Category {
+    /// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+    /// # }
+    /// use laravel_nestedset::Arrangement;
+    ///
+    /// # async fn example(body: &str) -> laravel::Result<()> {
+    /// // [{"id": 1, "children": [{"id": 3}, {"id": 2}]}, {"id": 4}]
+    /// let items: Vec<Arrangement<i64>> = serde_json::from_str(body)?;
+    /// Category::arrange(items).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Every listed node must be in one tree, the tree of the first one. Nodes of that tree the
+    /// list leaves out keep their parent and come after the listed siblings. One transaction
+    /// rebuilds the whole tree; returns how many rows changed.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NestedSetError::NodeNotFound`](crate::NestedSetError) when a listed node
+    /// isn't in the tree, with [`NestedSetError::DuplicateKey`](crate::NestedSetError) when one
+    /// is listed twice, and when a query fails. Nothing changes then.
+    fn arrange(items: Vec<Arrangement<Self::Key>>) -> impl Future<Output = laravel::Result<u64>> + Send
+    where
+        Option<Self::Key>: IntoExpr,
+    {
+        arrange::arrange::<Self>(None, items)
+    }
+
+    /// Rearranges the nodes below this one the way `items` lists them, as
+    /// [`arrange`](Self::arrange) does for roots, and reloads this node.
+    ///
+    /// # Errors
+    ///
+    /// As [`arrange`](Self::arrange), and with
+    /// [`NestedSetError::MoveIntoOwnSubtree`](crate::NestedSetError) when the list holds this
+    /// node or one above it.
+    fn arrange_children(
+        &mut self,
+        items: Vec<Arrangement<Self::Key>>,
+    ) -> impl Future<Output = laravel::Result<u64>> + Send
+    where
+        Option<Self::Key>: IntoExpr,
+    {
+        async move {
+            let changed = arrange::arrange(Some(&*self), items).await?;
+            *self = ops::reload_fresh(self).await?;
+            Ok(changed)
+        }
     }
 
     /// Checks every tree in the table and names the broken nodes.

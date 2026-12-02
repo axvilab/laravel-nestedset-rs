@@ -10,6 +10,7 @@ use crate::ops::{connection, lock_roots, lock_tree, untouched};
 
 /// What [`NestedSet::check_tree`] found: the keys of the broken nodes, by kind of damage.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TreeReport<K> {
     /// Nodes whose bounds can't be right: `lft` below 1, `lft >= rgt`, or an even width.
     pub oddness: Vec<K>,
@@ -19,6 +20,9 @@ pub struct TreeReport<K> {
     pub wrong_parent: Vec<K>,
     /// Nodes whose `parent_id` names a row that isn't in their tree.
     pub missing_parent: Vec<K>,
+    /// Nodes whose stored depth doesn't match their place, when the model has a
+    /// [`depth_column`](NestedSet::depth_column).
+    pub wrong_depth: Vec<K>,
 }
 
 impl<K> TreeReport<K> {
@@ -28,7 +32,8 @@ impl<K> TreeReport<K> {
         !(self.oddness.is_empty()
             && self.duplicates.is_empty()
             && self.wrong_parent.is_empty()
-            && self.missing_parent.is_empty())
+            && self.missing_parent.is_empty()
+            && self.wrong_depth.is_empty())
     }
 }
 
@@ -57,6 +62,7 @@ pub(crate) async fn check_tree<M: NestedSet>() -> laravel::Result<TreeReport<M::
         duplicates: Vec::new(),
         wrong_parent: Vec::new(),
         missing_parent: Vec::new(),
+        wrong_depth: Vec::new(),
     };
     for tree in trees::<M>().await? {
         check(&tree, &mut report);
@@ -84,19 +90,22 @@ fn check<M: NestedSet>(nodes: &[M], report: &mut TreeReport<M::Key>) {
         if seen[&node.lft()] > 1 || seen[&node.rgt()] > 1 {
             report.duplicates.push(key.clone());
         }
+        while open.last().is_some_and(|around| around.rgt() < node.lft()) {
+            open.pop();
+        }
+        let around = open
+            .last()
+            .filter(|around| around.rgt() > node.rgt())
+            .map(|around| around.node_key());
         match node.parent_key() {
             Some(parent) if !keys.contains(parent) => report.missing_parent.push(key.clone()),
-            parent => {
-                while open.last().is_some_and(|around| around.rgt() < node.lft()) {
-                    open.pop();
-                }
-                let around = open
-                    .last()
-                    .filter(|around| around.rgt() > node.rgt())
-                    .map(|around| around.node_key());
-                if !odd && around != parent {
-                    report.wrong_parent.push(key.clone());
-                }
+            parent if !odd && around != parent => report.wrong_parent.push(key.clone()),
+            _ => {}
+        }
+        if let Some(column) = M::depth_column() {
+            let depth = open.iter().filter(|around| around.rgt() > node.rgt()).count();
+            if !odd && usize::try_from(*column.get(node)).ok() != Some(depth) {
+                report.wrong_depth.push(key.clone());
             }
         }
         if !odd {
@@ -116,30 +125,57 @@ where
             let mut fixed = 0;
             for tree in &trees {
                 lock_tree::<M>(tx, &tree[0].scope()).await?;
-                for (node, lft, rgt, parent) in rebuild(tree) {
-                    if (lft, rgt, parent.as_ref()) == (node.lft(), node.rgt(), node.parent_key()) {
-                        continue;
-                    }
-                    let values = Values::new()
-                        .set(M::lft_column().name(), lft)
-                        .set(M::rgt_column().name(), rgt)
-                        .set(M::parent_column().name(), parent);
-                    __query::<M>()
-                        .filter(M::META.key.eq(node.node_key().clone()))
-                        .update_values(untouched::<M>(values))
-                        .await?;
-                    fixed += 1;
-                }
+                let parents: Vec<Option<M::Key>> = tree.iter().map(|node| node.parent_key().cloned()).collect();
+                fixed += write_rebuilt(tree, &parents).await?;
             }
             Ok(fixed)
         })
         .await
 }
 
+/// Writes the bounds, parent, and depth [`rebuild`] works out for one tree to the rows that
+/// differ, and returns how many it changed. `parents[i]` is the parent `nodes[i]` should have;
+/// siblings keep the order of `nodes`.
+pub(crate) async fn write_rebuilt<M: NestedSet>(nodes: &[M], parents: &[Option<M::Key>]) -> laravel::Result<u64>
+where
+    Option<M::Key>: IntoExpr,
+{
+    let mut changed = 0;
+    for (node, rebuilt) in rebuild(nodes, parents) {
+        let depth = M::depth_column().map(|column| (column, rebuilt.depth));
+        let same = (rebuilt.lft, rebuilt.rgt, rebuilt.parent.as_ref()) == (node.lft(), node.rgt(), node.parent_key())
+            && depth.is_none_or(|(column, depth)| *column.get(node) == depth);
+        if same {
+            continue;
+        }
+        let mut values = Values::new()
+            .set(M::lft_column().name(), rebuilt.lft)
+            .set(M::rgt_column().name(), rebuilt.rgt)
+            .set(M::parent_column().name(), rebuilt.parent);
+        if let Some((column, depth)) = depth {
+            values = values.set(column.name(), depth);
+        }
+        __query::<M>()
+            .filter(M::META.key.eq(node.node_key().clone()))
+            .update_values(untouched::<M>(values))
+            .await?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+/// Where a node belongs, as [`rebuild`] works it out.
+struct Rebuilt<K> {
+    lft: i64,
+    rgt: i64,
+    depth: i64,
+    parent: Option<K>,
+}
+
 /// The bounds and parent each node of one tree should have, from `parent_id`. Siblings keep their
 /// current order. A node whose parent is missing, or that sits in a `parent_id` cycle, becomes a
 /// root.
-fn rebuild<M: NestedSet>(nodes: &[M]) -> Vec<(&M, i64, i64, Option<M::Key>)> {
+fn rebuild<'a, M: NestedSet>(nodes: &'a [M], parents: &[Option<M::Key>]) -> Vec<(&'a M, Rebuilt<M::Key>)> {
     let positions: HashMap<&M::Key, usize> = nodes
         .iter()
         .enumerate()
@@ -147,10 +183,10 @@ fn rebuild<M: NestedSet>(nodes: &[M]) -> Vec<(&M, i64, i64, Option<M::Key>)> {
         .collect();
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut tops = Vec::new();
-    for (index, node) in nodes.iter().enumerate() {
-        match node.parent_key().and_then(|parent| positions.get(parent)) {
-            Some(&parent) => children.entry(parent).or_default().push(index),
-            None => tops.push(index),
+    for (index, parent) in parents.iter().enumerate() {
+        match parent.as_ref().and_then(|parent| positions.get(parent)) {
+            Some(&parent) if parent != index => children.entry(parent).or_default().push(index),
+            _ => tops.push(index),
         }
     }
 
@@ -165,12 +201,21 @@ fn rebuild<M: NestedSet>(nodes: &[M]) -> Vec<(&M, i64, i64, Option<M::Key>)> {
         }
         // Depth-first: (node, parent, whether its children are done).
         let mut stack = vec![(start, None::<usize>, false)];
-        let mut lfts: HashMap<usize, i64> = HashMap::new();
+        let mut lfts: HashMap<usize, (i64, i64)> = HashMap::new();
         while let Some((index, parent, done)) = stack.pop() {
             if done {
                 bound += 1;
                 let parent_key = parent.map(|parent| nodes[parent].node_key().clone());
-                result.push((&nodes[index], lfts[&index], bound, parent_key));
+                let (lft, depth) = lfts[&index];
+                result.push((
+                    &nodes[index],
+                    Rebuilt {
+                        lft,
+                        rgt: bound,
+                        depth,
+                        parent: parent_key,
+                    },
+                ));
                 continue;
             }
             if visited[index] {
@@ -178,7 +223,8 @@ fn rebuild<M: NestedSet>(nodes: &[M]) -> Vec<(&M, i64, i64, Option<M::Key>)> {
             }
             visited[index] = true;
             bound += 1;
-            lfts.insert(index, bound);
+            let depth = parent.map_or(0, |parent| lfts[&parent].1 + 1);
+            lfts.insert(index, (bound, depth));
             stack.push((index, parent, true));
             if let Some(below) = children.get(&index) {
                 for &child in below.iter().rev() {

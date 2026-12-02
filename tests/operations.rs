@@ -2,10 +2,10 @@ mod support;
 
 use laravel::db;
 use laravel::testing::prelude::*;
-use laravel_nestedset::{IntoTree, LoadRelatives, NestedSet, NewNode};
+use laravel_nestedset::{Arrangement, IntoTree, LoadRelatives, NestedSet, NewNode};
 use serde_json::json;
 
-use crate::support::{Category, MenuItem, assert_valid, create_tables, on_each_database, statements};
+use crate::support::{Category, Folder, MenuItem, assert_valid, create_tables, on_each_database, statements};
 
 /// Builds this shop and returns it by name:
 ///
@@ -530,6 +530,134 @@ async fn loads_relatives_of_a_list_at_once(app: Application) -> laravel::Result<
     .await
 }
 
+async fn keeps_the_depth_column_current(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let mut docs = Folder::create_root(Folder::create().name("Docs")).await?;
+        let mut guides = docs.create_child(Folder::create().name("Guides")).await?;
+        let mut install = guides.create_child(Folder::create().name("Install")).await?;
+        install.create_after(Folder::create().name("Upgrade")).await?;
+        let mut blog = Folder::create_root(Folder::create().name("Blog")).await?;
+        assert_eq!((docs.depth, guides.depth, install.depth, blog.depth), (0, 1, 2, 0));
+        assert_eq!(install.depth().await?, 2, "read from the column");
+
+        guides.append_to(&blog).await?;
+        blog.make_root().await?;
+        let depths = |rows: Vec<Folder>| rows.into_iter().map(|row| (row.name, row.depth)).collect::<Vec<_>>();
+        let all = Folder::query().scope(Folder::default_order).get().await?;
+        assert_eq!(
+            depths(all),
+            [
+                ("Docs".into(), 0),
+                ("Blog".into(), 0),
+                ("Guides".into(), 1),
+                ("Install".into(), 2),
+                ("Upgrade".into(), 2),
+            ]
+        );
+        let level_one = Folder::query().filter(Folder::depth.eq(1)).get().await?;
+        assert_eq!(depths(level_one), [("Guides".into(), 1)]);
+
+        db::query!("UPDATE folders SET depth = 9").update().await?;
+        let report = Folder::check_tree().await?;
+        assert_eq!(report.wrong_depth.len(), 5, "{report:?}");
+        assert_eq!(Folder::fix_tree().await?, 5);
+        assert!(!Folder::check_tree().await?.is_broken());
+        assert_eq!(Folder::find(install.id).await?.unwrap().depth, 2);
+        Ok(())
+    })
+    .await
+}
+
+async fn arranges_a_tree_from_a_nested_list(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            mut shop,
+            phones,
+            android,
+            iphone,
+            laptops,
+            tablets,
+            blog,
+        } = catalog().await?;
+
+        let changed = Category::arrange(vec![
+            Arrangement::new(blog.id).children([Arrangement::new(tablets.id)]),
+            Arrangement::new(shop.id).children([
+                Arrangement::new(laptops.id),
+                Arrangement::new(phones.id).children([Arrangement::new(iphone.id), Arrangement::new(android.id)]),
+            ]),
+        ])
+        .await?;
+        assert!(changed > 0);
+        assert_eq!(
+            outline().await?,
+            ["Blog", "Tablets", "Shop", "Laptops", "Phones", "iPhone", "Android"]
+        );
+
+        // A drag-and-drop editor sends JSON with `id` keys; nodes it leaves out keep their parent
+        // and come after the listed ones.
+        let body = format!(r#"[{{"id": {}}}, {{"id": {}, "children": []}}]"#, tablets.id, phones.id);
+        let items: Vec<Arrangement<i64>> = serde_json::from_str(&body)?;
+        shop = fresh(&shop).await?;
+        shop.arrange_children(items).await?;
+        assert_eq!(
+            outline().await?,
+            ["Blog", "Shop", "Tablets", "Phones", "iPhone", "Android", "Laptops"]
+        );
+        assert_eq!(shop.descendant_count(), 5, "the anchor is reloaded");
+        Ok(())
+    })
+    .await
+}
+
+async fn refuses_impossible_arrangements(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            mut shop,
+            mut phones,
+            blog,
+            ..
+        } = catalog().await?;
+        let before = outline().await?;
+
+        let error = Category::arrange(vec![Arrangement::new(blog.id), Arrangement::new(blog.id)])
+            .await
+            .expect_err("listed twice");
+        assert!(error.to_string().contains("more than once"), "{error}");
+
+        let error = Category::arrange(vec![Arrangement::new(blog.id), Arrangement::new(-1)])
+            .await
+            .expect_err("no such node");
+        assert!(error.to_string().contains("no longer exists"), "{error}");
+
+        let error = shop
+            .arrange_children(vec![Arrangement::new(shop.id)])
+            .await
+            .expect_err("a node can't go below itself");
+        assert!(error.to_string().contains("below it"), "{error}");
+        let error = phones
+            .arrange_children(vec![Arrangement::new(shop.id)])
+            .await
+            .expect_err("an ancestor can't go below its descendant");
+        assert!(error.to_string().contains("below it"), "{error}");
+
+        let header = MenuItem::create_root(MenuItem::create().menu_id(1).title("Header")).await?;
+        let footer = MenuItem::create_root(MenuItem::create().menu_id(2).title("Footer")).await?;
+        let error = MenuItem::arrange(vec![Arrangement::new(header.id), Arrangement::new(footer.id)])
+            .await
+            .expect_err("one tree at a time");
+        assert!(error.to_string().contains("no longer exists"), "{error}");
+
+        assert_eq!(outline().await?, before, "nothing changed");
+        assert_eq!(Category::arrange(Vec::new()).await?, 0);
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     moves_a_subtree_into_another_parent => "nestedset_move_parent",
     moves_to_every_place => "nestedset_move_places",
@@ -544,4 +672,7 @@ on_each_database! {
     filters_any_query_with_tree_conditions => "nestedset_conditions",
     loads_relatives_by_key => "nestedset_by_key",
     loads_relatives_of_a_list_at_once => "nestedset_batch",
+    keeps_the_depth_column_current => "nestedset_depth",
+    arranges_a_tree_from_a_nested_list => "nestedset_arrange",
+    refuses_impossible_arrangements => "nestedset_bad_arrange",
 }

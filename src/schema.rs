@@ -31,6 +31,11 @@ pub trait NestedSetBlueprint {
 
     /// Drops what [`nested_set`](Self::nested_set) added.
     fn drop_nested_set(&mut self);
+
+    /// Adds the optional `depth` column (big integer, default `0`) and an index on it. Return it
+    /// from [`NestedSet::depth_column`](crate::NestedSet::depth_column), then run
+    /// [`fix_tree`](crate::NestedSet::fix_tree) once to fill it on a table that has rows.
+    fn nested_set_depth(&mut self);
 }
 
 impl NestedSetBlueprint for Blueprint {
@@ -47,6 +52,11 @@ impl NestedSetBlueprint for Blueprint {
         };
         self.index(scoped(&["lft", "rgt", "parent_id"]));
         self.index("parent_id");
+    }
+
+    fn nested_set_depth(&mut self) {
+        self.big_integer("depth").default(0);
+        self.index("depth");
     }
 
     fn drop_nested_set(&mut self) {

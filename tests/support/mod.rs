@@ -61,6 +61,38 @@ impl NestedSet for MenuItem {
     }
 }
 
+/// A tree that stores each node's depth.
+#[model]
+pub struct Folder {
+    pub id: i64,
+    pub name: String,
+    #[default]
+    pub lft: i64,
+    #[default]
+    pub rgt: i64,
+    pub parent_id: Option<i64>,
+    #[default]
+    pub depth: i64,
+}
+
+impl NestedSet for Folder {
+    fn lft_column() -> Column<Self, i64> {
+        Folder::lft
+    }
+
+    fn rgt_column() -> Column<Self, i64> {
+        Folder::rgt
+    }
+
+    fn parent_column() -> Column<Self, Option<i64>> {
+        Folder::parent_id
+    }
+
+    fn depth_column() -> Option<Column<Self, i64>> {
+        Some(Folder::depth)
+    }
+}
+
 pub fn app(connection: ConnectionConfig) -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -75,6 +107,16 @@ pub async fn create_tables() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     connection.schema().drop_if_exists("categories").await?;
     connection.schema().drop_if_exists("menu_items").await?;
+    connection.schema().drop_if_exists("folders").await?;
+    connection
+        .schema()
+        .create("folders", |table| {
+            table.id();
+            table.string("name");
+            table.nested_set();
+            table.nested_set_depth();
+        })
+        .await?;
     connection
         .schema()
         .create("categories", |table| {

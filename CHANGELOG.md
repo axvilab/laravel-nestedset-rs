@@ -4,6 +4,35 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-02
+
+### Added
+
+- Tree conditions for any query, combinable with `&`, `|`, and `!`: `where_descendant_of`,
+  `where_descendant_or_self`, `where_ancestor_of`, `where_ancestor_or_self`, `where_child_of`,
+  `where_root`, `where_has_parent`, `where_leaf`, `where_has_children`.
+- Loading by key: `ancestors_of`, `ancestors_and_self_of`, `descendants_of`,
+  `descendants_and_self_of`, `children_of`, and `subtree_of`, which nests the subtree.
+- `LoadRelatives` for lists: `with_ancestors` and `with_descendants` load the relatives of every
+  node with one query.
+- `arrange` and `arrange_children`: rearrange a tree from a nested list of keys, such as the
+  JSON a drag-and-drop editor sends (`Arrangement`).
+- An optional depth column: `depth_column`, `table.nested_set_depth()`. Writes keep it current,
+  `depth()` reads it, and `check_tree` (`wrong_depth`) and `fix_tree` check and repair it.
+- `NestedSetServiceProvider` with the `nestedset:check` and `nestedset:fix` console commands.
+- `Scope::condition`.
+- Criterion benchmarks on 10,000 and 100,000 nodes, and a SQLite test with a pool of
+  concurrent writers.
+
+### Changed
+
+- Opening or closing a gap in the bounds is one `UPDATE` instead of two: inserts in the middle of
+  a large tree are about a third faster.
+- `create_root` places the new root with a plain query, so the model's `updating` hook and
+  `Updated` event no longer run for it.
+- `TreeReport` is `#[non_exhaustive]`.
+- Every example in the API documentation compiles.
+
 ## [0.1.0] - 2026-12-02
 
 First release.
@@ -35,4 +64,5 @@ First release.
 - Tests on SQLite, PostgreSQL, and MySQL, including concurrent writers, and a property test of
   random operation sequences.
 
+[0.2.0]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.0
 [0.1.0]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.1.0
