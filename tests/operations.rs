@@ -1,0 +1,419 @@
+mod support;
+
+use laravel::db;
+use laravel::testing::prelude::*;
+use laravel_nestedset::{IntoTree, NestedSet, NewNode};
+use serde_json::json;
+
+use crate::support::{Category, MenuItem, assert_valid, create_tables, on_each_database};
+
+/// Builds this shop and returns it by name:
+///
+/// ```text
+/// Shop
+///   Phones
+///     Android
+///     iPhone
+///   Laptops
+///   Tablets
+/// Blog
+/// ```
+async fn catalog() -> laravel::Result<Catalog> {
+    let mut shop = Category::create_root(Category::create().name("Shop")).await?;
+    let mut phones = shop.create_child(Category::create().name("Phones")).await?;
+    let android = phones.create_child(Category::create().name("Android")).await?;
+    let iphone = phones.create_child(Category::create().name("iPhone")).await?;
+    let laptops = shop.create_child(Category::create().name("Laptops")).await?;
+    let tablets = shop.create_child(Category::create().name("Tablets")).await?;
+    let blog = Category::create_root(Category::create().name("Blog")).await?;
+    Ok(Catalog {
+        shop: fresh(&shop).await?,
+        phones: fresh(&phones).await?,
+        android: fresh(&android).await?,
+        iphone: fresh(&iphone).await?,
+        laptops: fresh(&laptops).await?,
+        tablets: fresh(&tablets).await?,
+        blog: fresh(&blog).await?,
+    })
+}
+
+struct Catalog {
+    shop: Category,
+    phones: Category,
+    android: Category,
+    iphone: Category,
+    laptops: Category,
+    tablets: Category,
+    blog: Category,
+}
+
+async fn fresh(node: &Category) -> laravel::Result<Category> {
+    Ok(Category::find(node.id).await?.expect("the node exists"))
+}
+
+/// The table as an indented outline, in tree order, checking the invariants on the way.
+async fn outline() -> laravel::Result<Vec<String>> {
+    let nodes = Category::query().scope(Category::default_order).get().await?;
+    assert_valid(&nodes);
+    let report = Category::check_tree().await?;
+    assert!(!report.is_broken(), "{report:?}");
+    Ok(nodes.into_flat_tree().into_iter().map(|node| node.name).collect())
+}
+
+fn names(nodes: Vec<Category>) -> Vec<String> {
+    nodes.into_iter().map(|node| node.name).collect()
+}
+
+async fn moves_a_subtree_into_another_parent(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            mut phones, laptops, ..
+        } = catalog().await?;
+
+        phones.append_to(&laptops).await?;
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Laptops", "Phones", "Android", "iPhone", "Tablets", "Blog"]
+        );
+        assert_eq!(phones.parent_id, Some(laptops.id), "the moved node is reloaded");
+        let laptops = fresh(&laptops).await?;
+        assert_eq!(
+            names(laptops.descendants().get().await?),
+            ["Phones", "Android", "iPhone"]
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn moves_to_every_place(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            mut tablets,
+            phones,
+            mut android,
+            mut laptops,
+            blog,
+            ..
+        } = catalog().await?;
+
+        tablets.prepend_to(&phones).await?;
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Phones", "Tablets", "Android", "iPhone", "Laptops", "Blog"]
+        );
+
+        android.insert_after(&fresh(&blog).await?).await?;
+        assert_eq!(android.parent_id, None, "a neighbor of a root is a root");
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Phones", "Tablets", "iPhone", "Laptops", "Blog", "Android"]
+        );
+
+        laptops.insert_before(&fresh(&phones).await?).await?;
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Laptops", "Phones", "Tablets", "iPhone", "Blog", "Android"]
+        );
+
+        let mut phones = fresh(&phones).await?;
+        phones.make_root().await?;
+        assert_eq!(phones.parent_id, None);
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Laptops", "Blog", "Android", "Phones", "Tablets", "iPhone"]
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn moves_up_and_down_among_siblings(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            mut tablets, phones, ..
+        } = catalog().await?;
+
+        assert!(tablets.up(2).await?);
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Tablets", "Phones", "Android", "iPhone", "Laptops", "Blog"]
+        );
+        assert!(!tablets.up(1).await?, "nothing before the first child");
+
+        let mut phones = fresh(&phones).await?;
+        assert!(phones.down(1).await?);
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Tablets", "Laptops", "Phones", "Android", "iPhone", "Blog"]
+        );
+        assert!(!phones.down(1).await?, "nothing after the last child");
+        assert!(!phones.up(0).await?);
+        Ok(())
+    })
+    .await
+}
+
+async fn refuses_impossible_moves(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            mut phones, android, ..
+        } = catalog().await?;
+
+        let error = phones
+            .append_to(&android)
+            .await
+            .expect_err("a node can't go below itself");
+        assert!(error.to_string().contains("below it"), "{error}");
+        let itself = phones.clone();
+        let error = phones
+            .insert_after(&itself)
+            .await
+            .expect_err("a node can't go next to itself");
+        assert!(error.to_string().contains("itself"), "{error}");
+
+        let mut header = MenuItem::create_root(MenuItem::create().menu_id(1).title("Header")).await?;
+        let footer = MenuItem::create_root(MenuItem::create().menu_id(2).title("Footer")).await?;
+        let error = header.append_to(&footer).await.expect_err("trees stay apart");
+        assert!(error.to_string().contains("another tree"), "{error}");
+
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Phones", "Android", "iPhone", "Laptops", "Tablets", "Blog"]
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn deletes_a_subtree_and_closes_the_gap(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog { phones, .. } = catalog().await?;
+
+        assert_eq!(phones.delete_subtree().await?, 3);
+        assert_eq!(outline().await?, ["Shop", "Laptops", "Tablets", "Blog"]);
+        Ok(())
+    })
+    .await
+}
+
+async fn reads_siblings_parent_and_depth(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            shop,
+            phones,
+            android,
+            iphone,
+            laptops,
+            tablets,
+            blog,
+        } = catalog().await?;
+
+        assert_eq!(names(laptops.siblings().get().await?), ["Phones", "Tablets"]);
+        assert_eq!(names(phones.next_siblings().get().await?), ["Laptops", "Tablets"]);
+        assert_eq!(names(tablets.prev_siblings().get().await?), ["Phones", "Laptops"]);
+        assert_eq!(
+            laptops.next_sibling().await?.map(|node| node.name),
+            Some("Tablets".into())
+        );
+        assert_eq!(
+            laptops.prev_sibling().await?.map(|node| node.name),
+            Some("Phones".into())
+        );
+        assert_eq!(phones.prev_sibling().await?.map(|node| node.name), None);
+        assert_eq!(names(shop.siblings().get().await?), ["Blog"], "roots are siblings");
+
+        assert_eq!(android.parent().await?.map(|node| node.name), Some("Phones".into()));
+        assert!(shop.parent().await?.is_none());
+        assert_eq!(
+            (shop.depth().await?, phones.depth().await?, android.depth().await?),
+            (0, 1, 2)
+        );
+
+        assert!(android.is_child_of(&phones) && !android.is_child_of(&shop));
+        assert!(android.is_sibling_of(&iphone) && !android.is_sibling_of(&android));
+        assert!(!blog.is_sibling_of(&android));
+
+        let leaves = Category::leaves().scope(Category::default_order).get().await?;
+        assert_eq!(names(leaves), ["Android", "iPhone", "Laptops", "Tablets", "Blog"]);
+        let reversed = Category::query().scope(Category::reversed).first().await?;
+        assert_eq!(reversed.map(|node| node.name), Some("Blog".into()));
+        Ok(())
+    })
+    .await
+}
+
+async fn builds_nested_and_flat_trees(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog { phones, .. } = catalog().await?;
+
+        let tree = Category::query()
+            .scope(Category::default_order)
+            .get()
+            .await?
+            .into_tree();
+        let outline: Vec<(String, usize, Vec<String>)> = tree
+            .iter()
+            .map(|top| {
+                let children = top.children.iter().map(|child| child.node.name.clone()).collect();
+                (top.node.name.clone(), top.depth, children)
+            })
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                (
+                    "Shop".into(),
+                    0,
+                    vec!["Phones".into(), "Laptops".into(), "Tablets".into()]
+                ),
+                ("Blog".into(), 0, vec![]),
+            ]
+        );
+        assert_eq!(tree[0].children[0].children[1].depth, 2);
+
+        let subtree = phones.descendants().get().await?.into_tree();
+        let json = serde_json::to_value(&subtree)?;
+        assert_eq!(json[0]["name"], json!("Android"), "a subtree's top is its first level");
+        assert_eq!(json[0]["depth"], json!(0));
+        assert_eq!(json[1]["children"], json!([]));
+        assert!(json[0]["lft"].is_number(), "the model's fields are flattened in");
+
+        let flat = Category::query()
+            .scope(Category::reversed)
+            .get()
+            .await?
+            .into_flat_tree();
+        assert_eq!(
+            names(flat),
+            ["Blog", "Shop", "Tablets", "Laptops", "Phones", "iPhone", "Android"],
+            "siblings keep the query's order"
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn creates_a_tree_and_new_neighbors(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+
+        let mut shop = Category::create_tree(NewNode::new(Category::create().name("Shop")).children([
+            NewNode::new(Category::create().name("Phones")).children([
+                NewNode::new(Category::create().name("Android")),
+                NewNode::new(Category::create().name("iPhone")),
+            ]),
+            NewNode::new(Category::create().name("Laptops")),
+        ]))
+        .await?;
+        assert_eq!((shop.lft, shop.rgt), (1, 10), "the root is reloaded");
+
+        let mut laptops = Category::first_where(Category::name.eq("Laptops")).await?.unwrap();
+        laptops.create_before(Category::create().name("Tablets")).await?;
+        laptops.create_after(Category::create().name("Cameras")).await?;
+        shop.create_child_tree(
+            NewNode::new(Category::create().name("Audio"))
+                .children([NewNode::new(Category::create().name("Headphones"))]),
+        )
+        .await?;
+        assert_eq!(shop.descendant_count(), 8, "the parent is reloaded");
+
+        assert_eq!(
+            outline().await?,
+            [
+                "Shop",
+                "Phones",
+                "Android",
+                "iPhone",
+                "Tablets",
+                "Laptops",
+                "Cameras",
+                "Audio",
+                "Headphones"
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn checks_and_fixes_a_broken_tree(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            phones,
+            android,
+            laptops,
+            ..
+        } = catalog().await?;
+
+        // Break it the way plain writes do: a row deleted with a query, a bound overwritten, and
+        // a parent changed without moving the bounds.
+        Category::query().filter(Category::id.eq(phones.id)).delete().await?;
+        let (laptops_id, android_id) = (laptops.id, android.id);
+        db::query!("UPDATE categories SET rgt = 3 WHERE id = {laptops_id}")
+            .update()
+            .await?;
+        db::query!("UPDATE categories SET parent_id = {laptops_id} WHERE id = {android_id}")
+            .update()
+            .await?;
+
+        let report = Category::check_tree().await?;
+        assert!(report.is_broken());
+        assert!(report.oddness.contains(&laptops.id), "{report:?}");
+        assert!(report.missing_parent.len() == 1, "iPhone lost its parent: {report:?}");
+        assert!(!report.wrong_parent.is_empty(), "{report:?}");
+
+        let changed = Category::fix_tree().await?;
+        assert!(changed > 0);
+        assert!(!Category::check_tree().await?.is_broken());
+        assert_eq!(
+            outline().await?,
+            ["Shop", "Laptops", "Android", "Tablets", "iPhone", "Blog"],
+            "an orphan becomes a root where it stood"
+        );
+        assert_eq!(Category::fix_tree().await?, 0, "a valid tree needs no changes");
+        Ok(())
+    })
+    .await
+}
+
+async fn fills_bounds_from_parent_ids(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        // A table migrated from a plain parent_id tree: every bound is 0.
+        db::query!(
+            "INSERT INTO categories (id, name, lft, rgt, parent_id) VALUES
+             (1, 'Shop', 0, 0, NULL), (2, 'Phones', 0, 0, 1), (3, 'Android', 0, 0, 2),
+             (4, 'Laptops', 0, 0, 1), (5, 'Blog', 0, 0, NULL)"
+        )
+        .insert()
+        .await?;
+        assert!(Category::check_tree().await?.is_broken());
+
+        assert_eq!(Category::fix_tree().await?, 5);
+        assert_eq!(outline().await?, ["Shop", "Phones", "Android", "Laptops", "Blog"]);
+        Ok(())
+    })
+    .await
+}
+
+on_each_database! {
+    moves_a_subtree_into_another_parent => "nestedset_move_parent",
+    moves_to_every_place => "nestedset_move_places",
+    moves_up_and_down_among_siblings => "nestedset_up_down",
+    refuses_impossible_moves => "nestedset_bad_moves",
+    deletes_a_subtree_and_closes_the_gap => "nestedset_delete",
+    reads_siblings_parent_and_depth => "nestedset_siblings",
+    builds_nested_and_flat_trees => "nestedset_to_tree",
+    creates_a_tree_and_new_neighbors => "nestedset_create_tree",
+    checks_and_fixes_a_broken_tree => "nestedset_fix",
+    fills_bounds_from_parent_ids => "nestedset_fill",
+}
