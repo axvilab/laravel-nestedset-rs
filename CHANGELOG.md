@@ -30,6 +30,7 @@ All notable changes to this package are documented here. The format follows
   a large tree are about a third faster.
 - `create_root` places the new root with a plain query, so the model's `updating` hook and
   `Updated` event no longer run for it.
+- The package is dual licensed under MIT or Apache-2.0, as is usual for Rust crates.
 - `TreeReport` is `#[non_exhaustive]`.
 - Every example in the API documentation compiles.
 

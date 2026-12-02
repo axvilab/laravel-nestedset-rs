@@ -3,14 +3,14 @@ name = "laravel-nestedset"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 description = "Nested set trees for Laravel Rust models: fast subtree and ancestor queries, safe under concurrent writes."
 repository = "https://github.com/axvilab/laravel-nestedset-rs"
 documentation = "https://docs.rs/laravel-nestedset"
 readme = "README.md"
 keywords = ["laravel", "nested-set", "tree", "hierarchy", "eloquent"]
 categories = ["database", "web-programming", "data-structures"]
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE.md", "CHANGELOG.md"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md"]
 
 [features]
 ## Enables Laravel's SQLite driver. Applications usually enable their driver on `laravel-rust`
