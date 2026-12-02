@@ -26,14 +26,33 @@ pub struct TreeNode<M> {
 
 /// Builds trees from a list of nodes, such as the result of a query.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::model::{Column, model};
+/// # use laravel_nestedset::NestedSet;
+/// # #[model]
+/// # pub struct Category {
+/// #     pub id: i64,
+/// #     pub name: String,
+/// #     #[default]
+/// #     pub lft: i64,
+/// #     #[default]
+/// #     pub rgt: i64,
+/// #     pub parent_id: Option<i64>,
+/// # }
+/// # impl NestedSet for Category {
+/// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+/// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+/// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+/// # }
 /// use laravel_nestedset::IntoTree;
-///
+/// # async fn example() -> laravel::Result<()> {
 /// let menu = Category::query()
 ///     .scope(Category::default_order)
 ///     .get()
 ///     .await?
 ///     .into_tree();
+/// # Ok(())
+/// # }
 /// ```
 pub trait IntoTree<M> {
     /// Nests each node under its parent, when the parent is in the list. Nodes whose parent isn't
@@ -111,9 +130,26 @@ fn build<M>(
 /// A node to create with its children, for
 /// [`NestedSet::create_tree`] and [`NestedSet::create_child_tree`].
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::model::{Column, model};
+/// # use laravel_nestedset::NestedSet;
+/// # #[model]
+/// # pub struct Category {
+/// #     pub id: i64,
+/// #     pub name: String,
+/// #     #[default]
+/// #     pub lft: i64,
+/// #     #[default]
+/// #     pub rgt: i64,
+/// #     pub parent_id: Option<i64>,
+/// # }
+/// # impl NestedSet for Category {
+/// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+/// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+/// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+/// # }
 /// use laravel_nestedset::NewNode;
-///
+/// # async fn example() -> laravel::Result<()> {
 /// let shop = Category::create_tree(
 ///     NewNode::new(Category::create().name("Shop")).children([
 ///         NewNode::new(Category::create().name("Phones")),
@@ -121,6 +157,8 @@ fn build<M>(
 ///     ]),
 /// )
 /// .await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct NewNode<M: Model> {
     pub(crate) create: CreateBuilder<M>,

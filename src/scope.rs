@@ -2,7 +2,7 @@
 
 use std::fmt::{Debug, Write};
 
-use laravel::db::{Builder, Condition};
+use laravel::db::{self, Builder, Condition};
 use laravel::model::{Column, ComparableTo, CreateBuilder, FillValue, Model};
 
 type Setter<M> = Box<dyn Fn(CreateBuilder<M>) -> CreateBuilder<M> + Send + Sync>;
@@ -13,9 +13,27 @@ type Setter<M> = Box<dyn Fn(CreateBuilder<M>) -> CreateBuilder<M> + Send + Sync>
 /// new child gets its parent's scope values. Build it in
 /// [`NestedSet::scope`](crate::NestedSet::scope):
 ///
-/// ```ignore
-/// fn scope(&self) -> Scope<Self> {
-///     Scope::new().by(MenuItem::menu_id, &self.menu_id)
+/// ```no_run
+/// # use laravel::model::{Column, model};
+/// # use laravel_nestedset::{NestedSet, Scope};
+/// # #[model]
+/// # pub struct MenuItem {
+/// #     pub id: i64,
+/// #     pub menu_id: i64,
+/// #     pub title: String,
+/// #     #[default]
+/// #     pub lft: i64,
+/// #     #[default]
+/// #     pub rgt: i64,
+/// #     pub parent_id: Option<i64>,
+/// # }
+/// impl NestedSet for MenuItem {
+/// #     fn lft_column() -> Column<Self, i64> { MenuItem::lft }
+/// #     fn rgt_column() -> Column<Self, i64> { MenuItem::rgt }
+/// #     fn parent_column() -> Column<Self, Option<i64>> { MenuItem::parent_id }
+///     fn scope(&self) -> Scope<Self> {
+///         Scope::new().by(MenuItem::menu_id, &self.menu_id)
+///     }
 /// }
 /// ```
 pub struct Scope<M: Model> {
@@ -48,6 +66,13 @@ impl<M: Model> Scope<M> {
             .push(Box::new(move |create| create.set(column, owned.clone())));
         let _ = write!(self.key, "|{}={value:?}", column.name());
         self
+    }
+
+    /// The condition that matches the rows of this scope: every row when the scope has no
+    /// columns.
+    #[must_use]
+    pub fn condition(&self) -> Condition {
+        db::all(self.conditions.iter().cloned())
     }
 
     /// Filters `query` to the rows of this scope.

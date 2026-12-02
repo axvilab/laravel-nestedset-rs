@@ -164,3 +164,17 @@ on_each_database! {
     a_child_of_a_deleted_node_fails => "nestedset_deleted",
     concurrent_writes_keep_the_tree_valid => "nestedset_concurrent",
 }
+
+/// The in-memory SQLite runs above use one connection. A file database with a pool lets writers
+/// really overlap: each takes the write lock before it reads a bound.
+#[tokio::test]
+async fn concurrent_writes_on_a_sqlite_pool() -> laravel::Result<()> {
+    let path = std::env::temp_dir().join(format!("nestedset-concurrent-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut connection =
+        laravel::config::database::ConnectionConfig::new(format!("sqlite://{}?mode=rwc", path.display()));
+    connection.max_connections = 8;
+    let result = concurrent_writes_keep_the_tree_valid(crate::support::app(connection)).await;
+    let _ = std::fs::remove_file(&path);
+    result
+}

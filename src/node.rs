@@ -2,19 +2,19 @@
 
 use std::future::Future;
 
-use laravel::db::{Builder, IntoExpr, col};
+use laravel::db::{Builder, Condition, IntoExpr, col};
 use laravel::model::{__query, Column, CreateBuilder, Model};
 
 use crate::check::{self, TreeReport};
 use crate::ops::{self, NewPlace, Place};
 use crate::scope::Scope;
-use crate::tree::NewNode;
+use crate::tree::{IntoTree, NewNode, TreeNode};
 
 /// A model stored as a nested set: each row keeps the `lft` and `rgt` bounds of its subtree and
 /// the key of its parent.
 ///
-/// ```ignore
-/// use laravel::model::model;
+/// ```no_run
+/// use laravel::model::{Column, model};
 /// use laravel_nestedset::NestedSet;
 ///
 /// #[model]
@@ -59,9 +59,27 @@ pub trait NestedSet: Model {
     /// The columns that separate trees in one table, such as a menu's items by `menu_id`. The
     /// whole table by default.
     ///
-    /// ```ignore
-    /// fn scope(&self) -> Scope<Self> {
-    ///     Scope::new().by(MenuItem::menu_id, &self.menu_id)
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::{NestedSet, Scope};
+    /// # #[model]
+    /// # pub struct MenuItem {
+    /// #     pub id: i64,
+    /// #     pub menu_id: i64,
+    /// #     pub title: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// impl NestedSet for MenuItem {
+    /// #     fn lft_column() -> Column<Self, i64> { MenuItem::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { MenuItem::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { MenuItem::parent_id }
+    ///     fn scope(&self) -> Scope<Self> {
+    ///         Scope::new().by(MenuItem::menu_id, &self.menu_id)
+    ///     }
     /// }
     /// ```
     fn scope(&self) -> Scope<Self> {
@@ -122,43 +140,241 @@ pub trait NestedSet: Model {
     /// The roots of every tree in the table, ordered by their left bound.
     fn roots() -> Builder<Self> {
         __query::<Self>()
-            .filter(Self::parent_column().is_null())
+            .filter(Self::where_root())
             .order_by(Self::lft_column().asc())
     }
 
     /// The node's direct children, in tree order.
     fn children(&self) -> Builder<Self> {
-        self.tree_query()
-            .filter(Self::parent_column().eq(self.node_key().clone()))
+        __query::<Self>()
+            .filter(Self::where_child_of(self))
             .order_by(Self::lft_column().asc())
     }
 
     /// Every node below this one, in tree order: one query for the whole subtree.
     fn descendants(&self) -> Builder<Self> {
-        self.tree_query()
-            .filter(Self::lft_column().gt(self.lft()) & Self::rgt_column().lt(self.rgt()))
+        __query::<Self>()
+            .filter(Self::where_descendant_of(self))
             .order_by(Self::lft_column().asc())
     }
 
     /// The node and every node below it, in tree order.
     fn descendants_and_self(&self) -> Builder<Self> {
-        self.tree_query()
-            .filter(Self::lft_column().ge(self.lft()) & Self::rgt_column().le(self.rgt()))
+        __query::<Self>()
+            .filter(Self::where_descendant_or_self(self))
             .order_by(Self::lft_column().asc())
     }
 
-    /// Every node above this one, from the root down.
+    /// Every node above this one, from the root down: the breadcrumbs.
     fn ancestors(&self) -> Builder<Self> {
-        self.tree_query()
-            .filter(Self::lft_column().lt(self.lft()) & Self::rgt_column().gt(self.rgt()))
+        __query::<Self>()
+            .filter(Self::where_ancestor_of(self))
             .order_by(Self::lft_column().asc())
     }
 
     /// Every node above this one and the node itself, from the root down.
     fn ancestors_and_self(&self) -> Builder<Self> {
-        self.tree_query()
-            .filter(Self::lft_column().le(self.lft()) & Self::rgt_column().ge(self.rgt()))
+        __query::<Self>()
+            .filter(Self::where_ancestor_or_self(self))
             .order_by(Self::lft_column().asc())
+    }
+
+    /// Matches the nodes below `node`, in its tree. Combine it with any other condition:
+    ///
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::NestedSet;
+    /// # #[model]
+    /// # pub struct Category {
+    /// #     pub id: i64,
+    /// #     pub name: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Category {
+    /// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+    /// # }
+    /// # async fn example(phones: Category) -> laravel::Result<()> {
+    /// let pro_phones = Category::query()
+    ///     .filter(Category::where_descendant_of(&phones) & Category::name.contains("Pro"))
+    ///     .get()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    fn where_descendant_of(node: &Self) -> Condition {
+        node.scope().condition() & Self::lft_column().gt(node.lft()) & Self::rgt_column().lt(node.rgt())
+    }
+
+    /// Matches `node` and the nodes below it.
+    #[must_use]
+    fn where_descendant_or_self(node: &Self) -> Condition {
+        node.scope().condition() & Self::lft_column().ge(node.lft()) & Self::rgt_column().le(node.rgt())
+    }
+
+    /// Matches the nodes above `node`.
+    #[must_use]
+    fn where_ancestor_of(node: &Self) -> Condition {
+        node.scope().condition() & Self::lft_column().lt(node.lft()) & Self::rgt_column().gt(node.rgt())
+    }
+
+    /// Matches `node` and the nodes above it.
+    #[must_use]
+    fn where_ancestor_or_self(node: &Self) -> Condition {
+        node.scope().condition() & Self::lft_column().le(node.lft()) & Self::rgt_column().ge(node.rgt())
+    }
+
+    /// Matches the direct children of `node`.
+    #[must_use]
+    fn where_child_of(node: &Self) -> Condition {
+        node.scope().condition() & Self::parent_column().eq(node.node_key().clone())
+    }
+
+    /// Matches roots.
+    #[must_use]
+    fn where_root() -> Condition {
+        Self::parent_column().is_null()
+    }
+
+    /// Matches nodes with a parent.
+    #[must_use]
+    fn where_has_parent() -> Condition {
+        Self::parent_column().is_not_null()
+    }
+
+    /// Matches nodes without children.
+    #[must_use]
+    fn where_leaf() -> Condition {
+        let (lft, rgt) = (Self::lft_column().name(), Self::rgt_column().name());
+        col(rgt).eq(col(lft) + 1)
+    }
+
+    /// Matches nodes with children.
+    #[must_use]
+    fn where_has_children() -> Condition {
+        !Self::where_leaf()
+    }
+
+    /// The nodes above the node with `key`, from the root down, without loading the node first
+    /// yourself.
+    ///
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::NestedSet;
+    /// # #[model]
+    /// # pub struct Category {
+    /// #     pub id: i64,
+    /// #     pub name: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Category {
+    /// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+    /// # }
+    /// # async fn example(id: i64) -> laravel::Result<()> {
+    /// let breadcrumbs = Category::ancestors_of(id).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NestedSetError::NodeNotFound`](crate::NestedSetError) when there's no such
+    /// node, and when a query fails.
+    fn ancestors_of(key: Self::Key) -> impl Future<Output = laravel::Result<Vec<Self>>> + Send {
+        async move { ops::find::<Self>(&key).await?.ancestors().get().await }
+    }
+
+    /// The node with `key` and the nodes above it, from the root down.
+    ///
+    /// # Errors
+    ///
+    /// As [`ancestors_of`](Self::ancestors_of).
+    fn ancestors_and_self_of(key: Self::Key) -> impl Future<Output = laravel::Result<Vec<Self>>> + Send {
+        async move { ops::find::<Self>(&key).await?.ancestors_and_self().get().await }
+    }
+
+    /// The nodes below the node with `key`, in tree order.
+    ///
+    /// # Errors
+    ///
+    /// As [`ancestors_of`](Self::ancestors_of).
+    fn descendants_of(key: Self::Key) -> impl Future<Output = laravel::Result<Vec<Self>>> + Send {
+        async move { ops::find::<Self>(&key).await?.descendants().get().await }
+    }
+
+    /// The node with `key` and the nodes below it, in tree order.
+    ///
+    /// # Errors
+    ///
+    /// As [`ancestors_of`](Self::ancestors_of).
+    fn descendants_and_self_of(key: Self::Key) -> impl Future<Output = laravel::Result<Vec<Self>>> + Send {
+        async move { ops::find::<Self>(&key).await?.descendants_and_self().get().await }
+    }
+
+    /// The direct children of the node with `key`, in tree order.
+    ///
+    /// # Errors
+    ///
+    /// As [`ancestors_of`](Self::ancestors_of).
+    fn children_of(key: Self::Key) -> impl Future<Output = laravel::Result<Vec<Self>>> + Send {
+        async move { ops::find::<Self>(&key).await?.children().get().await }
+    }
+
+    /// The node with `key` and its whole subtree, nested: one query for the subtree.
+    ///
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::{NestedSet, Scope};
+    /// # #[model]
+    /// # pub struct MenuItem {
+    /// #     pub id: i64,
+    /// #     pub menu_id: i64,
+    /// #     pub title: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// impl NestedSet for MenuItem {
+    /// #     fn lft_column() -> Column<Self, i64> { MenuItem::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { MenuItem::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { MenuItem::parent_id }
+    ///     fn scope(&self) -> Scope<Self> {
+    ///         Scope::new().by(MenuItem::menu_id, &self.menu_id)
+    ///     }
+    /// }
+    /// # async fn example(header_id: i64) -> laravel::Result<()> {
+    /// let menu = MenuItem::subtree_of(header_id).await?; // a TreeNode with its children
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`ancestors_of`](Self::ancestors_of).
+    fn subtree_of(key: Self::Key) -> impl Future<Output = laravel::Result<TreeNode<Self>>> + Send {
+        async move {
+            let node = ops::find::<Self>(&key).await?;
+            let nodes = node.descendants_and_self().get().await?;
+            Ok(nodes
+                .into_tree()
+                .into_iter()
+                .next()
+                .expect("the node is in its own subtree"))
+        }
     }
 
     /// The node's parent, `None` for a root.
@@ -264,8 +480,28 @@ pub trait NestedSet: Model {
 
     /// Creates a new root after the last tree of its scope.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::NestedSet;
+    /// # #[model]
+    /// # pub struct Category {
+    /// #     pub id: i64,
+    /// #     pub name: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Category {
+    /// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+    /// # }
+    /// # async fn example() -> laravel::Result<()> {
     /// let shop = Category::create_root(Category::create().name("Shop")).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// # Errors
@@ -280,8 +516,28 @@ pub trait NestedSet: Model {
     /// Creates a new node as the last child of this one, and reloads this node. The child gets
     /// this node's scope values.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::NestedSet;
+    /// # #[model]
+    /// # pub struct Category {
+    /// #     pub id: i64,
+    /// #     pub name: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Category {
+    /// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+    /// # }
+    /// # async fn example(mut shop: Category) -> laravel::Result<()> {
     /// let phones = shop.create_child(Category::create().name("Phones")).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// # Errors

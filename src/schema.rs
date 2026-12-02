@@ -4,9 +4,11 @@ use laravel::db::schema::Blueprint;
 
 /// Adds the nested set columns and their index to a table.
 ///
-/// ```ignore
+/// ```no_run
 /// use laravel_nestedset::NestedSetBlueprint;
 ///
+/// # async fn example() -> laravel::Result<()> {
+/// # let tx = laravel::db::default_connection()?;
 /// tx.schema()
 ///     .create("categories", |table| {
 ///         table.id();
@@ -15,10 +17,12 @@ use laravel::db::schema::Blueprint;
 ///         table.timestamps();
 ///     })
 ///     .await?;
+/// # Ok(())
+/// # }
 /// ```
 pub trait NestedSetBlueprint {
-    /// Adds `lft` and `rgt` (big integers, default `0`), a nullable `parent_id`, and an index
-    /// on `lft`, `rgt`, and `parent_id`.
+    /// Adds `lft` and `rgt` (big integers, default `0`), a nullable `parent_id`, and the indexes
+    /// the queries and writes use: on `lft, rgt, parent_id`, on `rgt`, and on `parent_id`.
     fn nested_set(&mut self);
 
     /// [`nested_set`](Self::nested_set) for a table with several trees: the index starts with
@@ -38,9 +42,10 @@ impl NestedSetBlueprint for Blueprint {
         self.big_integer("lft").default(0);
         self.big_integer("rgt").default(0);
         self.big_integer("parent_id").nullable();
-        let mut columns: Vec<String> = scope.iter().map(|column| (*column).to_owned()).collect();
-        columns.extend(["lft", "rgt", "parent_id"].map(str::to_owned));
-        self.index(columns);
+        let scoped = |columns: &[&str]| -> Vec<String> {
+            scope.iter().chain(columns).map(|column| (*column).to_owned()).collect()
+        };
+        self.index(scoped(&["lft", "rgt", "parent_id"]));
         self.index("parent_id");
     }
 

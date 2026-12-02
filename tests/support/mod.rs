@@ -194,3 +194,24 @@ pub async fn fresh_database(url: &str, name: &str) -> laravel::Result<Connection
 }
 
 pub(crate) use on_each_database;
+
+/// Runs `run` and returns its result with the SQL of every query it ran.
+pub async fn statements<T>(run: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
+    use std::sync::{Arc, Mutex};
+
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let listening = Arc::new(Mutex::new(true));
+    db::listen({
+        let statements = Arc::clone(&statements);
+        let listening = Arc::clone(&listening);
+        move |query| {
+            if *listening.lock().unwrap() {
+                statements.lock().unwrap().push(query.sql.clone());
+            }
+        }
+    });
+    let result = run().await?;
+    *listening.lock().unwrap() = false;
+    let statements = statements.lock().unwrap().clone();
+    Ok((result, statements))
+}

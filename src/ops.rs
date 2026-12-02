@@ -2,7 +2,7 @@
 
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, AnyConnection, AnyTransaction, Driver, IntoExpr, Values, col};
-use laravel::model::{__query, CreateBuilder, Model, UpdateBuilder};
+use laravel::model::{__query, CreateBuilder, Model};
 
 use crate::error::NestedSetError;
 use crate::node::NestedSet;
@@ -35,6 +35,11 @@ pub(crate) fn connection<M: Model>() -> laravel::Result<AnyConnection> {
     }
 }
 
+/// Reads the node with `key`, failing when there's no such node.
+pub(crate) async fn find<M: NestedSet>(key: &M::Key) -> laravel::Result<M> {
+    reload::<M>(key).await
+}
+
 /// Reads the node with `key` again, failing when it no longer exists.
 async fn reload<M: NestedSet>(key: &M::Key) -> laravel::Result<M> {
     let node = __query::<M>().filter(M::META.key.eq(key.clone())).first().await?;
@@ -56,7 +61,7 @@ pub(crate) async fn create_root<M: NestedSet>(create: CreateBuilder<M>) -> larav
             // known. Roots of every tree take turns first, then the new root locks its own tree
             // and takes the bounds after the tree's last root.
             lock_roots::<M>(tx).await?;
-            let mut node = create.set(M::lft_column(), 0).set(M::rgt_column(), 0).await?;
+            let node = create.set(M::lft_column(), 0).set(M::rgt_column(), 0).await?;
             let scope = node.scope();
             lock_tree::<M>(tx, &scope).await?;
             let last = scope
@@ -65,11 +70,15 @@ pub(crate) async fn create_root<M: NestedSet>(create: CreateBuilder<M>) -> larav
                 .max::<i64>(M::rgt_column())
                 .await?
                 .unwrap_or(0);
-            UpdateBuilder::new(&mut node)
-                .set(M::lft_column(), last + 1)
-                .set(M::rgt_column(), last + 2)
+            // A plain query: placing the new root isn't an update of it, so no hooks or events.
+            let values = Values::new()
+                .set(M::lft_column().name(), last + 1)
+                .set(M::rgt_column().name(), last + 2);
+            __query::<M>()
+                .filter(M::META.key.eq(node.node_key().clone()))
+                .update_values(untouched::<M>(values))
                 .await?;
-            Ok(node)
+            reload::<M>(node.node_key()).await
         })
         .await
 }
@@ -96,7 +105,7 @@ where
                 NewPlace::Before => (fresh.lft(), fresh.parent_key().cloned()),
                 NewPlace::After => (fresh.rgt() + 1, fresh.parent_key().cloned()),
             };
-            shift::<M>(&scope, position, 2).await?;
+            shift::<M>(tx.driver(), &scope, position, 2).await?;
             let node = scope
                 .fill(create)
                 .set(M::lft_column(), position)
@@ -195,7 +204,7 @@ pub(crate) async fn delete_subtree<M: NestedSet>(node: &M) -> laravel::Result<u6
                 .filter(M::lft_column().ge(lft) & M::rgt_column().le(rgt))
                 .delete()
                 .await?;
-            shift::<M>(&scope, rgt + 1, -(rgt - lft + 1)).await?;
+            shift::<M>(tx.driver(), &scope, rgt + 1, -(rgt - lft + 1)).await?;
             Ok(deleted)
         })
         .await
@@ -239,16 +248,20 @@ async fn move_bounds<M: NestedSet>(
 }
 
 /// Adds `amount` to every bound at or after `position`: a positive amount opens a gap there, a
-/// negative one closes it.
-async fn shift<M: NestedSet>(scope: &Scope<M>, position: i64, amount: i64) -> laravel::Result<()> {
-    for column in [M::rgt_column(), M::lft_column()] {
-        let name = column.name();
-        scope
-            .apply(__query::<M>())
-            .filter(column.ge(position))
-            .update_values(untouched::<M>(Values::new().set(name, col(name) + amount)))
-            .await?;
-    }
+/// negative one closes it. One `UPDATE` over the rows whose right bound moves.
+async fn shift<M: NestedSet>(driver: Driver, scope: &Scope<M>, position: i64, amount: i64) -> laravel::Result<()> {
+    let (lft, rgt) = (M::lft_column().name(), M::rgt_column().name());
+    let quoted = quote(driver, lft);
+    // Only integers go into the SQL, so the expression can't carry anything else.
+    let case = format!("CASE WHEN {quoted} >= {position} THEN {quoted} + ({amount}) ELSE {quoted} END");
+    let values = Values::new()
+        .set(lft, db::raw!(AssertSqlSafe(case)))
+        .set(rgt, col(rgt) + amount);
+    scope
+        .apply(__query::<M>())
+        .filter(M::rgt_column().ge(position))
+        .update_values(untouched::<M>(values))
+        .await?;
     Ok(())
 }
 

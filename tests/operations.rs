@@ -2,10 +2,10 @@ mod support;
 
 use laravel::db;
 use laravel::testing::prelude::*;
-use laravel_nestedset::{IntoTree, NestedSet, NewNode};
+use laravel_nestedset::{IntoTree, LoadRelatives, NestedSet, NewNode};
 use serde_json::json;
 
-use crate::support::{Category, MenuItem, assert_valid, create_tables, on_each_database};
+use crate::support::{Category, MenuItem, assert_valid, create_tables, on_each_database, statements};
 
 /// Builds this shop and returns it by name:
 ///
@@ -405,6 +405,131 @@ async fn fills_bounds_from_parent_ids(app: Application) -> laravel::Result<()> {
     .await
 }
 
+async fn filters_any_query_with_tree_conditions(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            shop, phones, android, ..
+        } = catalog().await?;
+
+        let query = |condition| Category::query().filter(condition).scope(Category::default_order).get();
+        assert_eq!(
+            names(query(Category::where_descendant_of(&shop) & Category::name.ne("Laptops")).await?),
+            ["Phones", "Android", "iPhone", "Tablets"]
+        );
+        assert_eq!(
+            names(query(Category::where_descendant_or_self(&phones)).await?),
+            ["Phones", "Android", "iPhone"]
+        );
+        assert_eq!(
+            names(query(Category::where_ancestor_of(&android)).await?),
+            ["Shop", "Phones"]
+        );
+        assert_eq!(
+            names(query(Category::where_ancestor_or_self(&android)).await?),
+            ["Shop", "Phones", "Android"]
+        );
+        assert_eq!(
+            names(query(Category::where_child_of(&shop)).await?),
+            ["Phones", "Laptops", "Tablets"]
+        );
+        assert_eq!(names(query(Category::where_root()).await?), ["Shop", "Blog"]);
+        assert_eq!(
+            names(query(Category::where_has_parent() & Category::where_has_children()).await?),
+            ["Phones"]
+        );
+        assert_eq!(
+            names(query(Category::where_leaf() & !Category::where_descendant_of(&phones)).await?),
+            ["Laptops", "Tablets", "Blog"]
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn loads_relatives_by_key(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            shop, phones, android, ..
+        } = catalog().await?;
+
+        assert_eq!(names(Category::ancestors_of(android.id).await?), ["Shop", "Phones"]);
+        assert_eq!(
+            names(Category::ancestors_and_self_of(android.id).await?),
+            ["Shop", "Phones", "Android"]
+        );
+        assert_eq!(names(Category::descendants_of(phones.id).await?), ["Android", "iPhone"]);
+        assert_eq!(
+            names(Category::descendants_and_self_of(phones.id).await?),
+            ["Phones", "Android", "iPhone"]
+        );
+        assert_eq!(
+            names(Category::children_of(shop.id).await?),
+            ["Phones", "Laptops", "Tablets"]
+        );
+
+        let subtree = Category::subtree_of(phones.id).await?;
+        assert_eq!(subtree.node.name, "Phones");
+        assert_eq!(subtree.children.len(), 2);
+
+        let error = Category::ancestors_of(-1).await.expect_err("no such node");
+        assert!(error.to_string().contains("no longer exists"), "{error}");
+        Ok(())
+    })
+    .await
+}
+
+async fn loads_relatives_of_a_list_at_once(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        catalog().await?;
+
+        let leaves = Category::leaves().scope(Category::default_order).get().await?;
+        let (results, sql) = statements(async || leaves.with_ancestors().await).await?;
+        assert_eq!(sql.len(), 1, "one query for the whole list: {sql:#?}");
+        let paths: Vec<(String, Vec<String>)> = results
+            .into_iter()
+            .map(|result| (result.node.name, names(result.ancestors)))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("Android".into(), vec!["Shop".into(), "Phones".into()]),
+                ("iPhone".into(), vec!["Shop".into(), "Phones".into()]),
+                ("Laptops".into(), vec!["Shop".into()]),
+                ("Tablets".into(), vec!["Shop".into()]),
+                ("Blog".into(), vec![]),
+            ]
+        );
+
+        let roots = Category::roots().get().await?;
+        let trees = roots.with_descendants().await?;
+        let outline: Vec<(String, Vec<String>)> = trees
+            .iter()
+            .map(|tree| {
+                (
+                    tree.node.name.clone(),
+                    tree.children.iter().map(|child| child.node.name.clone()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                ("Shop".into(), vec!["Phones".into(), "Laptops".into(), "Tablets".into()]),
+                ("Blog".into(), vec![]),
+            ]
+        );
+        assert_eq!(trees[0].children[0].children.len(), 2, "grandchildren are nested too");
+
+        let json = serde_json::to_value(Vec::<Category>::new().with_ancestors().await?)?;
+        assert_eq!(json, json!([]), "an empty list needs no query");
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     moves_a_subtree_into_another_parent => "nestedset_move_parent",
     moves_to_every_place => "nestedset_move_places",
@@ -416,4 +541,7 @@ on_each_database! {
     creates_a_tree_and_new_neighbors => "nestedset_create_tree",
     checks_and_fixes_a_broken_tree => "nestedset_fix",
     fills_bounds_from_parent_ids => "nestedset_fill",
+    filters_any_query_with_tree_conditions => "nestedset_conditions",
+    loads_relatives_by_key => "nestedset_by_key",
+    loads_relatives_of_a_list_at_once => "nestedset_batch",
 }
