@@ -21,6 +21,8 @@ enum Op {
     Up(Index, u64),
     Down(Index, u64),
     DeleteSubtree(Index),
+    CopyTo(Index, Index),
+    CopyAsRoot(Index),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -36,6 +38,8 @@ fn op() -> impl Strategy<Value = Op> {
         (any::<Index>(), 1..3_u64).prop_map(|(a, by)| Op::Up(a, by)),
         (any::<Index>(), 1..3_u64).prop_map(|(a, by)| Op::Down(a, by)),
         any::<Index>().prop_map(Op::DeleteSubtree),
+        (any::<Index>(), any::<Index>()).prop_map(|(a, b)| Op::CopyTo(a, b)),
+        any::<Index>().prop_map(Op::CopyAsRoot),
     ]
 }
 
@@ -70,6 +74,8 @@ async fn apply(op: &Op, step: usize) -> laravel::Result<()> {
         Op::Up(a, by) => drop(pick(a).up(*by).await?),
         Op::Down(a, by) => drop(pick(a).down(*by).await?),
         Op::DeleteSubtree(a) => drop(pick(a).delete_subtree().await?),
+        Op::CopyTo(a, b) => drop(pick(a).copy_to(&pick(b)).await?),
+        Op::CopyAsRoot(a) => drop(pick(a).copy_as_root().await?),
     }
     Ok(())
 }

@@ -14,6 +14,7 @@ tree, so concurrent writers can't corrupt it.
 - [Quick start: shop categories](#quick-start-shop-categories)
 - [Creating nodes](#creating-nodes)
 - [Moving nodes](#moving-nodes)
+- [Copying a subtree](#copying-a-subtree)
 - [Deleting nodes](#deleting-nodes)
 - [Querying](#querying)
   - [Tree conditions in any query](#tree-conditions-in-any-query)
@@ -172,6 +173,19 @@ tablets.down(2).await?; // two places down
 The moved node is reloaded. A move fails, and changes nothing, when it would put a node inside
 its own subtree (`NestedSetError::MoveIntoOwnSubtree`) or into another tree of a scoped table
 (`NestedSetError::ScopeMismatch`).
+
+## Copying a subtree
+
+```rust
+let copy = phones.copy_to(&laptops).await?; // Phones, Android, iPhone, again below Laptops
+let template = menu.copy_as_root().await?;  // a copy after the last root of its tree
+```
+
+Every column is copied except the key and the timestamps, as `replicate` does. The space opens
+with one `UPDATE`, then the copies go in one by one, so the model's hooks and events run for
+each. A copy may go into another tree of a scoped table, such as the header menu into the footer
+menu: the copies take the target's scope values. It may also go below the node itself, as a copy
+of the subtree as it was.
 
 ## Deleting nodes
 
@@ -442,7 +456,7 @@ listed below itself fails the call, and nothing changes.
 
 ## Reacting to changes
 
-Every write dispatches `TreeChanged` once it commits: after `create_*`, every move,
+Every write dispatches `TreeChanged` once it commits: after `create_*`, every move and copy,
 `delete_subtree`, `arrange`, and a `fix_tree` that changed rows. A listener can drop a cached menu:
 
 ```rust
@@ -457,7 +471,7 @@ async fn forget_the_menu(event: Event<TreeChanged>) {
 }
 ```
 
-The event carries the `change` (`Created`, `Moved`, `Deleted`, `Arranged`, or `Fixed`) and, for a
+The event carries the `change` (`Created`, `Moved`, `Copied`, `Deleted`, `Arranged`, or `Fixed`) and, for a
 single node, its `key`.
 
 ## Several trees in one table: site menus
@@ -593,7 +607,7 @@ Every write runs in a transaction on the model's connection and first locks the 
 | Database | Lock |
 | --- | --- |
 | PostgreSQL | `pg_advisory_xact_lock` on the table and scope values |
-| MySQL, MariaDB | The tree's root rows, `FOR UPDATE`; new roots also take a named lock (`GET_LOCK`) |
+| MySQL, MariaDB | A named lock per tree (`GET_LOCK`), held until the commit |
 | SQLite | The database write lock, taken before any bound is read |
 
 The bounds of every node involved are read again under the lock, so a stale model in your hands
@@ -601,9 +615,20 @@ can't put a node in the wrong place. On PostgreSQL, writes to different trees of
 don't wait for each other. New roots and moves to root also take turns across the whole table,
 because a new root's tree is only known once its row is in.
 
-On MySQL and MariaDB, new roots take turns on a named lock for the table, so new trees don't
-deadlock on the same gap of the index. The lock is released when the root is in; the rows stay
-locked until the commit, so the next root waits for them.
+On MySQL and MariaDB, row locks in the default REPEATABLE READ mode also lock the gaps of the
+index next to a tree, so writers in neighbouring trees, such as two comment threads, would
+deadlock. There the package takes a named lock per tree instead, on a session of its own small
+pool, and releases it once the outermost transaction commits; if the transaction rolls back,
+the session closes and the server drops the lock. Under those locks it reads and writes rows by
+primary key, which locks rows without gaps. Writes that don't create rows run again by
+themselves after a deadlock, up to three times. Enable the package's `mysql` feature for this:
+
+```toml
+laravel-nestedset = { version = "0.2", features = ["mysql"] }
+```
+
+Without it, MySQL falls back to locking a tree's root rows with `FOR UPDATE`, which is correct
+but lets writers in neighbouring trees deadlock.
 
 The test suite runs concurrent writers on all three databases, and a property test runs random
 sequences of every operation, checking the tree after each step.
@@ -625,17 +650,21 @@ Criterion benchmarks (`cargo bench`, or `NESTEDSET_BENCH_URL=postgres://...` for
 tree of 100,000 nodes with ten children per node, in Docker on a developer machine. Your numbers
 will differ; the proportions are what matter.
 
-| Operation, 100,000 nodes | SQLite | PostgreSQL |
-| --- | --- | --- |
-| `children` | 0.18 ms | 0.35 ms |
-| `ancestors` of a leaf | 0.15 ms | 0.40 ms |
-| `with_ancestors` of 20 nodes | 0.24 ms | 0.56 ms |
-| `descendants` of a second-level node: 1,110 rows | 2.1 ms | 2.1 ms |
-| `descendants().count()` of a tenth of the tree | 0.62 ms | 1.9 ms |
-| `create_child` in the middle of the tree | 75 ms | 560 ms |
-| Move a 1,111-node subtree across the tree | 133 ms | 80–180 ms |
-| `check_tree` | 261 ms | 159 ms |
-| `fix_tree` on a table with only `parent_id` | 1.5 s | 4–6 s |
+| Operation, 100,000 nodes | SQLite | PostgreSQL | MySQL |
+| --- | --- | --- | --- |
+| `children` | 0.18 ms | 0.35 ms | 0.47 ms |
+| `ancestors` of a leaf | 0.15 ms | 0.40 ms | 0.51 ms |
+| `with_ancestors` of 20 nodes | 0.24 ms | 0.56 ms | 0.62 ms |
+| `descendants` of a second-level node: 1,110 rows | 2.1 ms | 2.1 ms | 2.7 ms |
+| `descendants().count()` of a tenth of the tree | 0.62 ms | 1.9 ms | 3.2 ms |
+| `create_child` in the middle of the tree | 75 ms | 560 ms | 420 ms |
+| Move a 1,111-node subtree across the tree | 133 ms | 80–180 ms | 76 ms |
+| `check_tree` | 261 ms | 159 ms | 160 ms |
+| `fix_tree` on a table with only `parent_id` | 1.5 s | 4–6 s | 3.4 s |
+
+The MySQL numbers were taken before 0.2.2 moved MySQL writes to the primary key; a write in the
+middle of one large tree is somewhat slower there now, and a write in a small tree of a scoped
+table, such as a comment thread, touches only that tree's rows.
 
 Reads stay under a few milliseconds as the tree grows. A write in the middle shifts the bounds of
 every node to its right, about half the table here: the price a nested set pays for its reads.

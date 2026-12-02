@@ -147,7 +147,7 @@ async fn concurrent_writes_keep_the_tree_valid(app: Application) -> laravel::Res
         );
         assert_eq!((children?.len(), roots?.len()), (16, 4));
 
-        let all = Category::query().get().await?;
+        let all = Category::query().order_by(Category::lft.asc()).get().await?;
         assert_eq!(all.len(), 21);
         assert_valid(&all);
         let shop = Category::find(shop.id).await?.unwrap();
@@ -291,6 +291,39 @@ async fn concurrent_moves_and_deletes_keep_the_tree_valid(app: Application) -> l
     .await
 }
 
+/// Many writers in one tree beside new trees whose scope values sort right next to it, over and
+/// over: on MySQL, locks on one tree must not reach into its neighbours.
+async fn writers_in_neighbouring_trees_never_deadlock(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let in_menu = |menu: i64| Scope::new().by(MenuItem::menu_id, &menu);
+        for round in 0..20_i64 {
+            let base = 1_000 + round * 100;
+            let tree =
+                MenuItem::create_root_in(in_menu(base), MenuItem::create().menu_id(base).title("Thread")).await?;
+            let replies = (0..12).map(|index| {
+                let mut tree = tree.clone();
+                async move {
+                    tree.create_child(MenuItem::create().menu_id(base).title(format!("Reply {index}")))
+                        .await
+                }
+            });
+            let threads = (1..7).map(|offset| {
+                let menu = base + offset;
+                MenuItem::create_root_in(in_menu(menu), MenuItem::create().menu_id(menu).title("New thread"))
+            });
+            let (replies, threads) = tokio::join!(
+                futures::future::try_join_all(replies),
+                futures::future::try_join_all(threads)
+            );
+            assert_eq!((replies?.len(), threads?.len()), (12, 6), "round {round}");
+        }
+        assert!(!MenuItem::check_tree().await?.is_broken());
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     builds_a_tree_with_valid_bounds => "nestedset_builds",
     queries_descendants_ancestors_and_children => "nestedset_queries",
@@ -301,6 +334,7 @@ on_each_database! {
     create_root_in_refuses_a_scope_of_other_columns => "nestedset_root_in_scope",
     concurrent_create_root_in_keeps_every_tree_valid => "nestedset_root_in_concurrent",
     concurrent_moves_and_deletes_keep_the_tree_valid => "nestedset_mixed_concurrent",
+    writers_in_neighbouring_trees_never_deadlock => "nestedset_neighbours",
 }
 
 /// The in-memory SQLite runs above use one connection. A file database with a pool lets writers

@@ -75,6 +75,7 @@ mod check;
 mod commands;
 mod error;
 mod event;
+mod locks;
 mod node;
 mod ops;
 mod relatives;

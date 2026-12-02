@@ -920,6 +920,34 @@ pub trait NestedSet: Model {
         ops::move_node(self, Some(neighbor), Place::After)
     }
 
+    /// Copies this node with its whole subtree as the last child of `target`, and returns the
+    /// copy. Every column is copied except the key and the timestamps, as `replicate` does, and
+    /// the copies take `target`'s tree: copy the header menu into the footer menu, say. The
+    /// copies are inserted one by one, so model hooks and events run for each.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node or `target` no longer exists or a query fails; nothing is copied
+    /// then.
+    fn copy_to(&self, target: &Self) -> impl Future<Output = laravel::Result<Self>> + Send
+    where
+        Option<Self::Key>: IntoExpr,
+    {
+        ops::copy_subtree(self, Some(target))
+    }
+
+    /// Copies this node with its whole subtree as a new root after the last one of its tree.
+    ///
+    /// # Errors
+    ///
+    /// As [`copy_to`](Self::copy_to).
+    fn copy_as_root(&self) -> impl Future<Output = laravel::Result<Self>> + Send
+    where
+        Option<Self::Key>: IntoExpr,
+    {
+        ops::copy_subtree(self, None)
+    }
+
     /// Moves this node `by` places up among its siblings. Returns whether it moved: `false`
     /// when there aren't `by` siblings before it.
     ///

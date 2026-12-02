@@ -4,6 +4,30 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-03
+
+### Fixed
+
+- MySQL and MariaDB: a new root created by `create_root` at the same time as a child of its tree
+  could take the bounds the child had just shifted, leaving two nodes with the same bounds. The
+  last bound is now read from the latest rows: the query builder drops `FOR UPDATE` from
+  aggregates such as `max`, so the read used a snapshot from before the tree's lock.
+- MySQL and MariaDB: writers in neighbouring trees of a scoped table, such as replies in one
+  comment thread and new threads beside it, deadlocked on the gap locks of the index. With the
+  `mysql` feature, a write now takes a named lock per tree (`GET_LOCK`) on a session of the
+  package's own pool, holds it until the outermost transaction commits, and reads and writes rows
+  by primary key, which locks no gaps. A rolled-back write closes its session, so no lock stays
+  behind.
+
+### Added
+
+- `copy_to` and `copy_as_root`: copy a node with its whole subtree, also into another tree of a
+  scoped table, with a new `TreeChange::Copied` event.
+- Moves, deletes, copies, `arrange`, and `fix_tree` run again by themselves after a deadlock, up
+  to three times; inside a transaction of the caller's they run once.
+- Benchmarks on MySQL, and a test of writers in one tree beside new neighbouring trees, twenty
+  rounds on each database.
+
 ## [0.2.1] - 2026-12-02
 
 ### Added
@@ -96,6 +120,7 @@ First release.
 - Tests on SQLite, PostgreSQL, and MySQL, including concurrent writers, and a property test of
   random operation sequences.
 
+[0.2.2]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.2
 [0.2.1]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.1
 [0.2.0]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.0
 [0.1.0]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.1.0

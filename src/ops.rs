@@ -1,11 +1,17 @@
 //! The writes: inserting, moving, and deleting nodes, each in a transaction that locks the tree.
 
 use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{self, AnyConnection, AnyTransaction, Driver, IntoExpr, Values, col};
-use laravel::model::{__query, CreateBuilder, Model};
+use laravel::db::{self, AnyConnection, Driver, IntoExpr, Values, col};
+
+/// How many times a write without a create runs again after a deadlock.
+pub(crate) const ATTEMPTS: u32 = 3;
+use std::collections::HashMap;
+
+use laravel::model::{__query, CreateBuilder, Model, Replica};
 
 use crate::error::NestedSetError;
 use crate::event::{TreeChange, changed};
+use crate::locks::Locks;
 use crate::node::NestedSet;
 use crate::scope::Scope;
 
@@ -38,12 +44,21 @@ pub(crate) fn connection<M: Model>() -> laravel::Result<AnyConnection> {
 
 /// Reads the node with `key`, failing when there's no such node.
 pub(crate) async fn find<M: NestedSet>(key: &M::Key) -> laravel::Result<M> {
-    reload::<M>(key).await
+    let node = __query::<M>().filter(M::META.key.eq(key.clone())).first().await?;
+    Ok(node.ok_or_else(|| NestedSetError::NodeNotFound {
+        model: M::META.name,
+        key: key.to_string(),
+    })?)
 }
 
-/// Reads the node with `key` again, failing when it no longer exists.
+/// Reads the node with `key` again inside a write, locking its row by key, so it's the latest
+/// committed version; fails when the node no longer exists.
 async fn reload<M: NestedSet>(key: &M::Key) -> laravel::Result<M> {
-    let node = __query::<M>().filter(M::META.key.eq(key.clone())).first().await?;
+    let node = __query::<M>()
+        .filter(M::META.key.eq(key.clone()))
+        .lock_for_update()
+        .first()
+        .await?;
     Ok(node.ok_or_else(|| NestedSetError::NodeNotFound {
         model: M::META.name,
         key: key.to_string(),
@@ -61,62 +76,28 @@ pub(crate) async fn create_root<M: NestedSet>(create: CreateBuilder<M>) -> larav
             // The scope lives in the new row's columns, so the row goes in before its tree is
             // known. Roots of every tree take turns first, then the new root locks its own tree
             // and takes the bounds after the tree's last root.
-            let named = take_named_roots_lock::<M>(tx).await?;
-            let result = place_new_root(tx, create).await;
-            release_named_roots_lock::<M>(tx, named).await?;
-            result
+            let mut locks = Locks::open::<M>(tx).await?;
+            locks.roots::<M>(tx).await?;
+            let node = with_depth(create.set(M::lft_column(), 0).set(M::rgt_column(), 0), 0).await?;
+            let scope = node.scope();
+            locks.tree(tx, &scope).await?;
+            // The insert read its row back before the tree's lock: on MySQL that started the
+            // transaction's snapshot, so the last bound needs a read of the latest rows.
+            let last = last_bound(&locks, &scope, Some(node.node_key()), true).await?;
+            // A plain query: placing the new root isn't an update of it, so no hooks or events.
+            let values = Values::new()
+                .set(M::lft_column().name(), last + 1)
+                .set(M::rgt_column().name(), last + 2);
+            __query::<M>()
+                .filter(M::META.key.eq(node.node_key().clone()))
+                .update_values(untouched::<M>(values))
+                .await?;
+            changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
+            let node = reload::<M>(node.node_key()).await?;
+            locks.release_after_commit(tx).await?;
+            Ok(node)
         })
         .await
-}
-
-async fn place_new_root<M: NestedSet>(tx: &mut AnyTransaction<'_>, create: CreateBuilder<M>) -> laravel::Result<M> {
-    lock_roots::<M>(tx).await?;
-    let node = with_depth(create.set(M::lft_column(), 0).set(M::rgt_column(), 0), 0).await?;
-    let scope = node.scope();
-    lock_tree::<M>(tx, &scope).await?;
-    // The last bound of a tree is its last root's: reading only roots uses the parent index.
-    let last = scope
-        .apply(__query::<M>())
-        .filter(M::where_root() & M::META.key.ne(node.node_key().clone()))
-        .max::<i64>(M::rgt_column())
-        .await?
-        .unwrap_or(0);
-    // A plain query: placing the new root isn't an update of it, so no hooks or events.
-    let values = Values::new()
-        .set(M::lft_column().name(), last + 1)
-        .set(M::rgt_column().name(), last + 2);
-    __query::<M>()
-        .filter(M::META.key.eq(node.node_key().clone()))
-        .update_values(untouched::<M>(values))
-        .await?;
-    changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
-    reload::<M>(node.node_key()).await
-}
-
-/// On MySQL and MariaDB, new roots take turns on a named lock: a tree without rows has nothing to
-/// lock, and two new trees would deadlock on the same gap of the index. Returns whether it took
-/// the lock. The lock goes with [`release_named_roots_lock`] before the transaction ends; the
-/// rows the transaction wrote stay locked until it commits, so the next one waits for them.
-async fn take_named_roots_lock<M: NestedSet>(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
-    if !matches!(tx.driver(), Driver::MySql | Driver::MariaDb) {
-        return Ok(false);
-    }
-    let name = format!("{}|roots", M::META.table);
-    let locked: Option<i64> = db::query!(tx, "SELECT GET_LOCK({name}, 30)").scalar().await?;
-    if locked != Some(1) {
-        return Err(laravel::Error::msg(format!(
-            "Timed out waiting for the lock on `{name}`."
-        )));
-    }
-    Ok(true)
-}
-
-async fn release_named_roots_lock<M: NestedSet>(tx: &mut AnyTransaction<'_>, taken: bool) -> laravel::Result<()> {
-    if taken {
-        let name = format!("{}|roots", M::META.table);
-        db::query!(tx, "SELECT RELEASE_LOCK({name})").select().await?;
-    }
-    Ok(())
 }
 
 /// Inserts a new root into the tree of `scope`, locking only that tree: one insert, with the
@@ -124,37 +105,45 @@ async fn release_named_roots_lock<M: NestedSet>(tx: &mut AnyTransaction<'_>, tak
 pub(crate) async fn create_root_in<M: NestedSet>(scope: Scope<M>, create: CreateBuilder<M>) -> laravel::Result<M> {
     connection::<M>()?
         .transaction(async |tx| {
-            let named = take_named_roots_lock::<M>(tx).await?;
-            let result = insert_root(tx, &scope, create).await;
-            release_named_roots_lock::<M>(tx, named).await?;
-            result
+            let mut locks = Locks::open::<M>(tx).await?;
+            locks.tree(tx, &scope).await?;
+            let last = last_bound(&locks, &scope, None, false).await?;
+            let create = scope
+                .fill(create)
+                .set(M::lft_column(), last + 1)
+                .set(M::rgt_column(), last + 2);
+            let node = with_depth(create, 0).await?;
+            if node.scope().lock_name() != scope.lock_name() {
+                return Err(NestedSetError::OutsideScope { model: M::META.name }.into());
+            }
+            changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
+            locks.release_after_commit(tx).await?;
+            Ok(node)
         })
         .await
 }
 
-async fn insert_root<M: NestedSet>(
-    tx: &mut AnyTransaction<'_>,
+/// The last bound of the tree of `scope`: its last root's right bound, `0` for an empty tree.
+/// Reading only roots uses the parent index. `except` leaves out a root being placed.
+async fn last_bound<M: NestedSet>(
+    locks: &Locks,
     scope: &Scope<M>,
-    create: CreateBuilder<M>,
-) -> laravel::Result<M> {
-    lock_tree::<M>(tx, scope).await?;
-    let last = scope
-        .apply(__query::<M>())
-        .filter(M::where_root())
-        .lock_for_update()
-        .max::<i64>(M::rgt_column())
-        .await?
-        .unwrap_or(0);
-    let create = scope
-        .fill(create)
-        .set(M::lft_column(), last + 1)
-        .set(M::rgt_column(), last + 2);
-    let node = with_depth(create, 0).await?;
-    if node.scope().lock_name() != scope.lock_name() {
-        return Err(NestedSetError::OutsideScope { model: M::META.name }.into());
+    except: Option<&M::Key>,
+    latest: bool,
+) -> laravel::Result<i64> {
+    let mut roots = scope.apply(__query::<M>()).filter(M::where_root());
+    if let Some(except) = except {
+        roots = roots.filter(M::META.key.ne(except.clone()));
     }
-    changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
-    Ok(node)
+    let roots = if latest {
+        locks.latest(roots)
+    } else {
+        locks.fresh(roots)
+    };
+    // The last root itself rather than `max`: an aggregate drops `FOR UPDATE`, and with it the
+    // read of the latest rows.
+    let last = roots.order_by(M::rgt_column().desc()).first().await?;
+    Ok(last.map_or(0, |root| root.rgt()))
 }
 
 /// Inserts a new node next to `anchor`, and reloads `anchor`.
@@ -170,7 +159,8 @@ where
     let key = anchor.node_key().clone();
     let (node, fresh) = connection::<M>()?
         .transaction(async |tx| {
-            lock_tree::<M>(tx, &scope).await?;
+            let mut locks = Locks::open::<M>(tx).await?;
+            locks.tree(tx, &scope).await?;
             // The caller's copy of the anchor may be stale: read its bounds again under the lock.
             let fresh = reload::<M>(&key).await?;
             let (position, parent) = match place {
@@ -180,7 +170,7 @@ where
                 NewPlace::After => (fresh.rgt() + 1, fresh.parent_key().cloned()),
             };
             let depth = stored_depth(&fresh) + i64::from(matches!(place, NewPlace::FirstChild | NewPlace::LastChild));
-            shift::<M>(tx.driver(), &scope, position, 2).await?;
+            shift::<M>(&locks, &scope, position, 2).await?;
             let create = scope
                 .fill(create)
                 .set(M::lft_column(), position)
@@ -189,6 +179,7 @@ where
             let node = with_depth(create, depth).await?;
             changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
             let fresh = reload::<M>(&key).await?;
+            locks.release_after_commit(tx).await?;
             Ok((node, fresh))
         })
         .await?;
@@ -216,23 +207,17 @@ where
     let key = node.node_key().clone();
     let target_key = target.map(|target| target.node_key().clone());
     let fresh = connection::<M>()?
-        .transaction(async |tx| {
+        .transaction_with_attempts(ATTEMPTS, async |tx| {
+            let mut locks = Locks::open::<M>(tx).await?;
             if matches!(place, Place::Root) {
-                lock_roots::<M>(tx).await?;
+                locks.roots::<M>(tx).await?;
             }
-            lock_tree::<M>(tx, &scope).await?;
+            locks.tree(tx, &scope).await?;
             let fresh = reload::<M>(&key).await?;
             let (lft, rgt) = (fresh.lft(), fresh.rgt());
 
             let (position, parent, depth) = match &target_key {
-                None => {
-                    let last = scope
-                        .apply(__query::<M>())
-                        .filter(M::where_root())
-                        .max::<i64>(M::rgt_column())
-                        .await?;
-                    (last.unwrap_or(0) + 1, None, 0)
-                }
+                None => (last_bound(&locks, &scope, None, false).await? + 1, None, 0),
                 Some(target_key) => {
                     let target = reload::<M>(target_key).await?;
                     if target.lft() >= lft && target.lft() <= rgt {
@@ -254,7 +239,7 @@ where
             };
 
             if position != lft && position != rgt + 1 {
-                move_bounds::<M>(tx.driver(), &scope, lft, rgt, position).await?;
+                move_bounds::<M>(&locks, &scope, lft, rgt, position).await?;
             }
             if parent.as_ref() != fresh.parent_key() {
                 let name = M::parent_column().name();
@@ -270,18 +255,81 @@ where
                 && shift != 0
             {
                 let name = column.name();
-                scope
-                    .apply(__query::<M>())
-                    .filter(M::lft_column().between(moved.lft(), moved.rgt()))
-                    .update_values(untouched::<M>(Values::new().set(name, col(name) + shift)))
-                    .await?;
-                return reload::<M>(&key).await;
+                let subtree = M::lft_column().between(moved.lft(), moved.rgt());
+                let values = untouched::<M>(Values::new().set(name, col(name) + shift));
+                locks.update(&scope, subtree, values).await?;
             }
+            let moved = reload::<M>(&key).await?;
+            locks.release_after_commit(tx).await?;
             Ok(moved)
         })
         .await?;
     *node = fresh;
     Ok(())
+}
+
+/// Copies `node` with its subtree: as the last child of `target`, or as the last root of `node`'s
+/// tree when `target` is `None`. Returns the copy of `node`.
+pub(crate) async fn copy_subtree<M: NestedSet>(node: &M, target: Option<&M>) -> laravel::Result<M>
+where
+    Option<M::Key>: IntoExpr,
+{
+    let source_key = node.node_key().clone();
+    let target_key = target.map(|target| target.node_key().clone());
+    let source_scope = node.scope();
+    let scope = target.map_or_else(|| node.scope(), NestedSet::scope);
+    connection::<M>()?
+        .transaction(async |tx| {
+            let mut locks = Locks::open::<M>(tx).await?;
+            if target_key.is_none() {
+                locks.roots::<M>(tx).await?;
+            }
+            locks.tree(tx, &scope).await?;
+            if source_scope.lock_name() != scope.lock_name() {
+                locks.tree(tx, &source_scope).await?;
+            }
+            let source = reload::<M>(&source_key).await?;
+            let rows = locks
+                .fresh(__query::<M>().filter(M::where_descendant_or_self(&source)))
+                .order_by(M::lft_column().asc())
+                .get()
+                .await?;
+
+            let (position, top_parent, top_depth) = match &target_key {
+                Some(target_key) => {
+                    let target = reload::<M>(target_key).await?;
+                    (target.rgt(), Some(target_key.clone()), stored_depth(&target) + 1)
+                }
+                None => (last_bound(&locks, &scope, None, false).await? + 1, None, 0),
+            };
+            shift::<M>(&locks, &scope, position, source.rgt() - source.lft() + 1).await?;
+
+            // Rows come in tree order, so every parent is copied before its children.
+            let offset = position - source.lft();
+            let depth_offset = top_depth - stored_depth(&source);
+            let mut copies: HashMap<M::Key, M::Key> = HashMap::new();
+            let mut top = None;
+            for row in &rows {
+                let parent = if row.node_key() == source.node_key() {
+                    top_parent.clone()
+                } else {
+                    row.parent_key().and_then(|parent| copies.get(parent)).cloned()
+                };
+                let create = scope
+                    .fill(CreateBuilder::<M>::new().fill(Replica::__new(row)))
+                    .set(M::lft_column(), row.lft() + offset)
+                    .set(M::rgt_column(), row.rgt() + offset)
+                    .set(M::parent_column(), parent);
+                let copy = with_depth(create, stored_depth(row) + depth_offset).await?;
+                copies.insert(row.node_key().clone(), copy.node_key().clone());
+                top.get_or_insert(copy);
+            }
+            let top = top.expect("a subtree holds its own top");
+            changed::<M>(TreeChange::Copied, Some(top.node_key())).await?;
+            locks.release_after_commit(tx).await?;
+            Ok(top)
+        })
+        .await
 }
 
 /// Deletes the node and its subtree, and closes the gap they leave. Returns the number of rows
@@ -290,17 +338,15 @@ pub(crate) async fn delete_subtree<M: NestedSet>(node: &M) -> laravel::Result<u6
     let scope = node.scope();
     let key = node.node_key().clone();
     connection::<M>()?
-        .transaction(async |tx| {
-            lock_tree::<M>(tx, &scope).await?;
+        .transaction_with_attempts(ATTEMPTS, async |tx| {
+            let mut locks = Locks::open::<M>(tx).await?;
+            locks.tree(tx, &scope).await?;
             let fresh = reload::<M>(&key).await?;
             let (lft, rgt) = (fresh.lft(), fresh.rgt());
-            let deleted = scope
-                .apply(__query::<M>())
-                .filter(M::lft_column().ge(lft) & M::rgt_column().le(rgt))
-                .delete()
-                .await?;
-            shift::<M>(tx.driver(), &scope, rgt + 1, -(rgt - lft + 1)).await?;
+            let deleted = locks.delete(&scope, M::lft_column().between(lft, rgt)).await?;
+            shift::<M>(&locks, &scope, rgt + 1, -(rgt - lft + 1)).await?;
             changed::<M>(TreeChange::Deleted, Some(&key)).await?;
+            locks.release_after_commit(tx).await?;
             Ok(deleted)
         })
         .await
@@ -309,7 +355,7 @@ pub(crate) async fn delete_subtree<M: NestedSet>(node: &M) -> laravel::Result<u6
 /// Moves the block `lft..=rgt` so that it starts at `position`, shifting the nodes between the
 /// two places the other way: one `UPDATE`, whatever the size of the subtree.
 async fn move_bounds<M: NestedSet>(
-    driver: Driver,
+    locks: &Locks,
     scope: &Scope<M>,
     lft: i64,
     rgt: i64,
@@ -323,6 +369,7 @@ async fn move_bounds<M: NestedSet>(
         (position, lft - 1, position - lft, width)
     };
     let (low, high) = (from.min(lft), to.max(rgt));
+    let driver = locks.driver();
 
     let mut values = Values::new();
     for name in [M::lft_column().name(), M::rgt_column().name()] {
@@ -335,30 +382,23 @@ async fn move_bounds<M: NestedSet>(
         );
         values = values.set(name, db::raw!(AssertSqlSafe(case)));
     }
-    scope
-        .apply(__query::<M>())
-        .filter(M::lft_column().between(low, high) | M::rgt_column().between(low, high))
-        .update_values(untouched::<M>(values))
-        .await?;
-    Ok(())
+    let rows = M::lft_column().between(low, high) | M::rgt_column().between(low, high);
+    locks.update(scope, rows, untouched::<M>(values)).await
 }
 
 /// Adds `amount` to every bound at or after `position`: a positive amount opens a gap there, a
 /// negative one closes it. One `UPDATE` over the rows whose right bound moves.
-async fn shift<M: NestedSet>(driver: Driver, scope: &Scope<M>, position: i64, amount: i64) -> laravel::Result<()> {
+async fn shift<M: NestedSet>(locks: &Locks, scope: &Scope<M>, position: i64, amount: i64) -> laravel::Result<()> {
     let (lft, rgt) = (M::lft_column().name(), M::rgt_column().name());
-    let quoted = quote(driver, lft);
+    let quoted = quote(locks.driver(), lft);
     // Only integers go into the SQL, so the expression can't carry anything else.
     let case = format!("CASE WHEN {quoted} >= {position} THEN {quoted} + ({amount}) ELSE {quoted} END");
     let values = Values::new()
         .set(lft, db::raw!(AssertSqlSafe(case)))
         .set(rgt, col(rgt) + amount);
-    scope
-        .apply(__query::<M>())
-        .filter(M::rgt_column().ge(position))
-        .update_values(untouched::<M>(values))
-        .await?;
-    Ok(())
+    locks
+        .update(scope, M::rgt_column().ge(position), untouched::<M>(values))
+        .await
 }
 
 /// The node's stored depth, `0` when the model has no depth column.
@@ -388,59 +428,4 @@ pub(crate) fn quote(driver: Driver, name: &str) -> String {
         Driver::MySql | Driver::MariaDb => format!("`{}`", name.replace('`', "``")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),
     }
-}
-
-/// Makes every other root creation and move to root in the table wait until this transaction ends.
-pub(crate) async fn lock_roots<M: NestedSet>(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    match tx.driver() {
-        Driver::Postgres => {
-            let name = format!("{}|roots", M::META.table);
-            db::query!(tx, "SELECT pg_advisory_xact_lock(hashtext({name}))")
-                .select()
-                .await?;
-        }
-        Driver::MySql | Driver::MariaDb => {
-            __query::<M>()
-                .filter(M::parent_column().is_null())
-                .lock_for_update()
-                .get()
-                .await?;
-        }
-        Driver::Sqlite => take_write_lock::<M>().await?,
-    }
-    Ok(())
-}
-
-/// Makes every other write to the tree of `scope` wait until this transaction ends.
-pub(crate) async fn lock_tree<M: NestedSet>(tx: &mut AnyTransaction<'_>, scope: &Scope<M>) -> laravel::Result<()> {
-    match tx.driver() {
-        Driver::Postgres => {
-            let name = scope.lock_name();
-            db::query!(tx, "SELECT pg_advisory_xact_lock(hashtext({name}))")
-                .select()
-                .await?;
-        }
-        Driver::MySql | Driver::MariaDb => {
-            // Lock the tree's roots and, through the index's gap lock, the place a new root would
-            // take.
-            scope
-                .apply(__query::<M>())
-                .filter(M::parent_column().is_null())
-                .lock_for_update()
-                .get()
-                .await?;
-        }
-        Driver::Sqlite => take_write_lock::<M>().await?,
-    }
-    Ok(())
-}
-
-/// SQLite has one writer at a time: take the write lock now, before reading any bound.
-async fn take_write_lock<M: NestedSet>() -> laravel::Result<()> {
-    let name = M::lft_column().name();
-    __query::<M>()
-        .filter(db::raw!("1 = 0"))
-        .update_values(Values::new().set(name, col(name)))
-        .await?;
-    Ok(())
 }

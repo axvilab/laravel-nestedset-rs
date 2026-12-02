@@ -11,6 +11,8 @@ pub enum TreeChange {
     Created,
     /// A node moved with its subtree.
     Moved,
+    /// A node was copied with its subtree; the key is the copy's.
+    Copied,
     /// A node was deleted with its subtree.
     Deleted,
     /// The tree was rearranged from a list.

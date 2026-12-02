@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::check::write_rebuilt;
 use crate::error::NestedSetError;
 use crate::event::{TreeChange, changed};
+use crate::locks::Locks;
 use crate::node::NestedSet;
-use crate::ops::{connection, find, lock_roots, lock_tree};
+use crate::ops::{ATTEMPTS, connection, find};
 
 /// A node's place in a new arrangement: its key and its children, in order. It deserializes from
 /// the JSON a drag-and-drop tree editor sends, with the key as `key` or `id`:
@@ -73,16 +74,18 @@ where
         return Ok(0);
     };
 
+    // The tree, read before the transaction: inside it, every read comes after the locks.
+    let scope = match anchor {
+        Some(anchor) => anchor.scope(),
+        None => find::<M>(&first).await?.scope(),
+    };
     connection::<M>()?
-        .transaction(async |tx| {
-            let scope = match anchor {
-                Some(anchor) => anchor.scope(),
-                None => find::<M>(&first).await?.scope(),
-            };
-            lock_roots::<M>(tx).await?;
-            lock_tree::<M>(tx, &scope).await?;
-            let tree = scope
-                .apply(__query::<M>())
+        .transaction_with_attempts(ATTEMPTS, async |tx| {
+            let mut locks = Locks::open::<M>(tx).await?;
+            locks.roots::<M>(tx).await?;
+            locks.tree(tx, &scope).await?;
+            let tree = locks
+                .fresh(scope.apply(__query::<M>()))
                 .order_by(M::lft_column().asc())
                 .get()
                 .await?;
@@ -131,6 +134,7 @@ where
                 .collect();
             let changed_rows = write_rebuilt(&nodes, &parents).await?;
             changed::<M>(TreeChange::Arranged, None).await?;
+            locks.release_after_commit(tx).await?;
             Ok(changed_rows)
         })
         .await

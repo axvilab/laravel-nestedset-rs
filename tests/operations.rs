@@ -873,6 +873,66 @@ async fn works_with_uuid_keys(app: Application) -> laravel::Result<()> {
     .await
 }
 
+async fn copies_subtrees(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            phones,
+            android,
+            laptops,
+            blog,
+            ..
+        } = catalog().await?;
+
+        let copy = phones.copy_to(&laptops).await?;
+        assert_ne!(copy.id, phones.id);
+        assert_eq!((copy.name.as_str(), copy.parent_id), ("Phones", Some(laptops.id)));
+        assert_eq!(
+            outline().await?,
+            [
+                "Shop", "Phones", "Android", "iPhone", "Laptops", "Phones", "Android", "iPhone", "Tablets", "Blog"
+            ]
+        );
+        let copied_children = copy.children().get().await?;
+        assert!(copied_children.iter().all(|child| child.parent_id == Some(copy.id)));
+        assert_eq!(
+            names(phones.children().get().await?),
+            ["Android", "iPhone"],
+            "the original stays"
+        );
+
+        // Into its own subtree: the copy is of the subtree as it was.
+        let android = fresh(&android).await?;
+        fresh(&phones).await?.copy_to(&android).await?;
+        let below_android = fresh(&android).await?.descendants().get().await?;
+        assert_eq!(names(below_android), ["Phones", "Android", "iPhone"]);
+
+        let root = fresh(&blog).await?.copy_as_root().await?;
+        assert_eq!((root.name.as_str(), root.parent_id), ("Blog", None));
+        assert_eq!(outline().await?.last().map(String::as_str), Some("Blog"));
+
+        // Into another tree of a scoped table: the copies take the target's scope.
+        let mut header = MenuItem::create_root(MenuItem::create().menu_id(1).title("Header")).await?;
+        let mut blog_link = header.create_child(MenuItem::create().menu_id(1).title("Blog")).await?;
+        blog_link
+            .create_child(MenuItem::create().menu_id(1).title("Archive"))
+            .await?;
+        let footer = MenuItem::create_root(MenuItem::create().menu_id(2).title("Footer")).await?;
+        let copy = fresh_menu(&blog_link).await?.copy_to(&footer).await?;
+        assert_eq!(copy.menu_id, 2);
+        let footer_tree = MenuItem::query().filter(MenuItem::menu_id.eq(2)).get().await?;
+        assert_valid(&footer_tree);
+        assert_eq!(footer_tree.len(), 3);
+        assert!(!MenuItem::check_tree().await?.is_broken());
+        Ok(())
+    })
+    .await
+}
+
+async fn fresh_menu(item: &MenuItem) -> laravel::Result<MenuItem> {
+    Ok(MenuItem::find(item.id).await?.expect("the item exists"))
+}
+
 on_each_database! {
     moves_a_subtree_into_another_parent => "nestedset_move_parent",
     moves_to_every_place => "nestedset_move_places",
@@ -894,4 +954,5 @@ on_each_database! {
     finds_nodes_by_path_and_lists_allowed_parents => "nestedset_paths",
     dispatches_tree_changed_after_each_write => "nestedset_events",
     works_with_uuid_keys => "nestedset_uuid",
+    copies_subtrees => "nestedset_copy",
 }

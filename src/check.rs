@@ -9,8 +9,9 @@ use laravel::model::__query;
 
 use crate::chain::integer_key;
 use crate::event::{TreeChange, changed};
+use crate::locks::Locks;
 use crate::node::NestedSet;
-use crate::ops::{connection, lock_roots, lock_tree, quote, untouched};
+use crate::ops::{ATTEMPTS, connection, quote, untouched};
 
 /// What [`NestedSet::check_tree`] found: the keys of the broken nodes, by kind of damage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +43,13 @@ impl<K> TreeReport<K> {
 }
 
 /// Splits the table's rows into their trees, each in bound order.
-async fn trees<M: NestedSet>() -> laravel::Result<Vec<Vec<M>>> {
-    let rows = __query::<M>()
+async fn trees<M: NestedSet>(locks: Option<&Locks>) -> laravel::Result<Vec<Vec<M>>> {
+    let query = __query::<M>();
+    let query = match locks {
+        Some(locks) => locks.fresh(query),
+        None => query,
+    };
+    let rows = query
         .order_by(M::lft_column().asc())
         .order_by(M::META.key.asc())
         .get()
@@ -68,7 +74,7 @@ pub(crate) async fn check_tree<M: NestedSet>() -> laravel::Result<TreeReport<M::
         missing_parent: Vec::new(),
         wrong_depth: Vec::new(),
     };
-    for tree in trees::<M>().await? {
+    for tree in trees::<M>(None).await? {
         check(&tree, &mut report);
     }
     Ok(report)
@@ -122,19 +128,27 @@ pub(crate) async fn fix_tree<M: NestedSet>() -> laravel::Result<u64>
 where
     Option<M::Key>: IntoExpr,
 {
+    // Which trees there are, read before the transaction: inside it, every read comes after the
+    // locks.
+    let mut scopes: Vec<_> = trees::<M>(None).await?.iter().map(|tree| tree[0].scope()).collect();
+    scopes.sort_by_key(crate::scope::Scope::lock_name);
     connection::<M>()?
-        .transaction(async |tx| {
-            lock_roots::<M>(tx).await?;
-            let trees = trees::<M>().await?;
+        .transaction_with_attempts(ATTEMPTS, async |tx| {
+            let mut locks = Locks::open::<M>(tx).await?;
+            locks.roots::<M>(tx).await?;
+            for scope in &scopes {
+                locks.tree(tx, scope).await?;
+            }
+            let trees = trees::<M>(Some(&locks)).await?;
             let mut fixed = 0;
             for tree in &trees {
-                lock_tree::<M>(tx, &tree[0].scope()).await?;
                 let parents: Vec<Option<M::Key>> = tree.iter().map(|node| node.parent_key().cloned()).collect();
                 fixed += write_rebuilt(tree, &parents).await?;
             }
             if fixed > 0 {
                 changed::<M>(TreeChange::Fixed, None).await?;
             }
+            locks.release_after_commit(tx).await?;
             Ok(fixed)
         })
         .await
