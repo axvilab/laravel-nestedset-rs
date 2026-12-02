@@ -324,6 +324,83 @@ async fn writers_in_neighbouring_trees_never_deadlock(app: Application) -> larav
     .await
 }
 
+/// Writes inside the caller's own transaction share its locks: a second write to the same tree
+/// doesn't wait for the commit the first one holds its lock until.
+async fn writes_in_one_transaction_share_their_locks(app: Application) -> laravel::Result<()> {
+    use std::time::{Duration, Instant};
+
+    Box::pin(app.scope(async || {
+        create_tables().await?;
+        let started = Instant::now();
+        Box::pin(laravel::db::transaction(async |_| {
+            let mut root = Category::create_root(Category::create().name("Root")).await?;
+            let a = root.create_child(Category::create().name("A")).await?;
+            let b = root.create_child(Category::create().name("B")).await?;
+            root.create_child(Category::create().name("C")).await?;
+            a.delete_subtree().await?;
+            b.delete_subtree().await?;
+            // Another tree in the same transaction.
+            let mut header = MenuItem::create_root(MenuItem::create().menu_id(1).title("Header")).await?;
+            header.create_child(MenuItem::create().menu_id(1).title("Blog")).await?;
+            Ok(())
+        }))
+        .await?;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(categories().await?.len(), 2);
+        assert!(!Category::check_tree().await?.is_broken());
+        assert!(!MenuItem::check_tree().await?.is_broken());
+
+        // The locks are gone after the commit: a write from a new transaction doesn't wait.
+        let started = Instant::now();
+        let mut root = Category::query()
+            .filter(Category::name.eq("Root"))
+            .first()
+            .await?
+            .unwrap();
+        root.create_child(Category::create().name("After commit")).await?;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        // And after a rollback.
+        let failed = Box::pin(laravel::db::transaction(async |_| {
+            let mut root = Category::query()
+                .filter(Category::name.eq("Root"))
+                .first()
+                .await?
+                .unwrap();
+            root.create_child(Category::create().name("Rolled back")).await?;
+            Err::<(), _>(laravel::Error::msg("roll back"))
+        }))
+        .await;
+        assert!(failed.is_err());
+        let started = Instant::now();
+        let mut root = Category::query()
+            .filter(Category::name.eq("Root"))
+            .first()
+            .await?
+            .unwrap();
+        root.create_child(Category::create().name("After rollback")).await?;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        let names: Vec<String> = categories().await?.into_iter().map(|row| row.0).collect();
+        assert_eq!(names, ["Root", "C", "After commit", "After rollback"]);
+        assert!(!Category::check_tree().await?.is_broken());
+        Ok(())
+    }))
+    .await
+}
+
 on_each_database! {
     builds_a_tree_with_valid_bounds => "nestedset_builds",
     queries_descendants_ancestors_and_children => "nestedset_queries",
@@ -335,6 +412,7 @@ on_each_database! {
     concurrent_create_root_in_keeps_every_tree_valid => "nestedset_root_in_concurrent",
     concurrent_moves_and_deletes_keep_the_tree_valid => "nestedset_mixed_concurrent",
     writers_in_neighbouring_trees_never_deadlock => "nestedset_neighbours",
+    writes_in_one_transaction_share_their_locks => "nestedset_one_transaction",
 }
 
 /// The in-memory SQLite runs above use one connection. A file database with a pool lets writers

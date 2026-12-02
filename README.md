@@ -620,8 +620,9 @@ index next to a tree, so writers in neighbouring trees, such as two comment thre
 deadlock. There the package takes a named lock per tree instead, on a session of its own small
 pool, and releases it once the outermost transaction commits; if the transaction rolls back,
 the session closes and the server drops the lock. Under those locks it reads and writes rows by
-primary key, which locks rows without gaps. Writes that don't create rows run again by
-themselves after a deadlock, up to three times. Enable the package's `mysql` feature for this:
+primary key, which locks rows without gaps. Writes inside one transaction of yours share their
+locks, so two replies in one thread don't wait for each other. Writes that don't create rows run
+again by themselves after a deadlock, up to three times. Enable the package's `mysql` feature for this:
 
 ```toml
 laravel-nestedset = { version = "0.2", features = ["mysql"] }

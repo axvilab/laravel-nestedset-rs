@@ -1,6 +1,6 @@
 [package]
 name = "laravel-nestedset"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -19,11 +19,12 @@ sqlite = ["laravel-rust/database-sqlite"]
 ## Enables Laravel's PostgreSQL driver.
 postgres = ["laravel-rust/database-postgres"]
 ## Enables Laravel's MySQL and MariaDB driver.
-mysql = ["laravel-rust/database-mysql"]
+mysql = ["laravel-rust/database-mysql", "dep:tokio"]
 
 [dependencies]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 
 [dev-dependencies]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database", "database-sqlite"] }

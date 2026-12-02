@@ -4,6 +4,17 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-03
+
+### Fixed
+
+- MySQL and MariaDB with the `mysql` feature: two writes to one tree inside a transaction of the
+  caller's, such as two replies in one comment thread, waited for each other until the lock
+  timeout, because each write took its locks on a session of its own. The writes on one
+  transaction connection now share a session, where `GET_LOCK` is re-entrant. Each write
+  releases exactly the locks it took once the outermost transaction commits, or in the
+  background after a rollback, and the session goes back to its pool when the last write is done.
+
 ## [0.2.2] - 2026-12-03
 
 ### Fixed
@@ -120,6 +131,7 @@ First release.
 - Tests on SQLite, PostgreSQL, and MySQL, including concurrent writers, and a property test of
   random operation sequences.
 
+[0.2.3]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.3
 [0.2.2]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.2
 [0.2.1]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.1
 [0.2.0]: https://github.com/axvilab/laravel-nestedset-rs/releases/tag/v0.2.0

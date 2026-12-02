@@ -36,14 +36,14 @@ impl Locks {
             clippy::extra_unused_type_parameters
         )
     )]
-    pub(crate) async fn open<M: NestedSet>(tx: &AnyTransaction<'_>) -> laravel::Result<Self> {
+    pub(crate) async fn open<M: NestedSet>(tx: &mut AnyTransaction<'_>) -> laravel::Result<Self> {
         let driver = tx.driver();
         Ok(Self {
             driver,
             nested: tx.level() > 1,
             #[cfg(feature = "mysql")]
             session: if is_mysql(driver) {
-                Some(mysql::Session::open::<M>().await?)
+                Some(mysql::Session::open::<M>(tx).await?)
             } else {
                 None
             },
@@ -214,12 +214,13 @@ async fn take_write_lock<M: NestedSet>() -> laravel::Result<()> {
 #[cfg(feature = "mysql")]
 mod mysql {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::time::{Duration, Instant};
 
     use laravel::config::database::{ConnectionConfig, Database, Source};
     use laravel::db::sqlx::pool::PoolConnection;
     use laravel::db::sqlx::{self, MySql};
-    use laravel::db::{AnyConnection, DatabaseManager};
+    use laravel::db::{self, AnyConnection, AnyTransaction, DatabaseManager};
 
     use crate::node::NestedSet;
     use crate::ops::connection;
@@ -229,57 +230,192 @@ mod mysql {
     /// hold it.
     const SESSIONS: u32 = 16;
 
-    /// A session that holds named locks, from a pool kept per database URL.
+    /// How long a write waits between two tries of a lock that another session holds.
+    const RETRY: Duration = Duration::from_millis(20);
+
+    /// A session holding named locks for the writes on one transaction connection. `GET_LOCK` is
+    /// re-entrant on a session, so two writes in one transaction share the locks instead of
+    /// waiting for each other until the commit that would release them.
+    struct Shared {
+        connection: tokio::sync::Mutex<Option<PoolConnection<MySql>>>,
+        /// How long `InnoDB` waits for a row lock: a lock wait gives up after as long.
+        timeout: Duration,
+    }
+
+    /// The writes using each shared session, by the transaction connection's id.
+    type Registry = HashMap<i64, (Arc<Shared>, usize)>;
+
+    fn registry() -> MutexGuard<'static, Registry> {
+        static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+        REGISTRY
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One write's use of a shared session, with the locks it took. It releases exactly those,
+    /// so another write sharing the session keeps its own, even a write of the next transaction
+    /// on the same connection that starts before this one's release has run.
     pub(super) struct Session {
-        connection: Option<PoolConnection<MySql>>,
+        key: i64,
+        shared: Arc<Shared>,
+        held: Vec<String>,
+        released: bool,
     }
 
     impl Session {
-        pub(super) async fn open<M: NestedSet>() -> laravel::Result<Self> {
+        pub(super) async fn open<M: NestedSet>(tx: &mut AnyTransaction<'_>) -> laravel::Result<Self> {
+            let key: i64 = db::query!(tx, "SELECT CAST(CONNECTION_ID() AS SIGNED)")
+                .scalar()
+                .await?
+                .unwrap_or_default();
+            if let Some(shared) = join(key) {
+                return Ok(Self::new(key, shared));
+            }
             let pool = pool(&connection::<M>()?)?;
-            let connection = pool.typed::<MySql>()?.acquire().await?;
-            Ok(Self {
-                connection: Some(connection),
-            })
+            let mut session = pool.typed::<MySql>()?.acquire().await?;
+            let seconds: i64 = sqlx::query_scalar("SELECT CAST(@@innodb_lock_wait_timeout AS SIGNED)")
+                .fetch_one(&mut *session)
+                .await?;
+            let fresh = Arc::new(Shared {
+                connection: tokio::sync::Mutex::new(Some(session)),
+                timeout: Duration::from_secs(u64::try_from(seconds).unwrap_or(50)),
+            });
+            let mut registry = registry();
+            // Another write on this connection may have got there first: then share its session,
+            // and this one goes back to the pool unused.
+            let shared = if let Some((shared, users)) = registry.get_mut(&key) {
+                *users += 1;
+                Arc::clone(shared)
+            } else {
+                registry.insert(key, (Arc::clone(&fresh), 1));
+                fresh
+            };
+            drop(registry);
+            Ok(Self::new(key, shared))
         }
 
-        /// Waits for the lock `name`, as long as `InnoDB` waits for a row lock.
+        fn new(key: i64, shared: Arc<Shared>) -> Self {
+            Self {
+                key,
+                shared,
+                held: Vec::new(),
+                released: false,
+            }
+        }
+
+        /// Takes the lock `name`, trying again while another session holds it, as long as
+        /// `InnoDB` waits for a row lock. The shared session is free between the tries, so a
+        /// write waiting here never blocks a release on the same session.
         pub(super) async fn lock(&mut self, name: &str) -> laravel::Result<()> {
-            let connection = self.connection.as_mut().expect("a session is open until it's released");
-            let locked: Option<i64> =
-                sqlx::query_scalar("SELECT GET_LOCK(CONCAT('nestedset:', SHA1(?)), @@innodb_lock_wait_timeout)")
-                    .bind(name)
-                    .fetch_one(&mut **connection)
-                    .await?;
-            if locked == Some(1) {
-                return Ok(());
+            let deadline = Instant::now() + self.shared.timeout;
+            loop {
+                let locked: Option<i64> = {
+                    let mut connection = self.shared.connection.lock().await;
+                    let Some(connection) = connection.as_mut() else {
+                        return Err(laravel::Error::msg("The nested set lock session closed."));
+                    };
+                    sqlx::query_scalar("SELECT GET_LOCK(CONCAT('nestedset:', SHA1(?)), 0)")
+                        .bind(name)
+                        .fetch_one(&mut **connection)
+                        .await?
+                };
+                if locked == Some(1) {
+                    self.held.push(name.to_owned());
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(laravel::Error::msg(format!(
+                        "Timed out waiting for the nested set lock on `{name}`."
+                    )));
+                }
+                tokio::time::sleep(RETRY).await;
             }
-            Err(laravel::Error::msg(format!(
-                "Timed out waiting for the nested set lock on `{name}`."
-            )))
         }
 
-        /// Releases every lock and returns the session to its pool. A session that can't release
-        /// them closes instead, which releases them too.
+        /// Releases this write's locks, after the outermost transaction commits.
         pub(super) async fn release(mut self) -> laravel::Result<()> {
-            if let Some(mut connection) = self.connection.take() {
-                let released = sqlx::query("SELECT RELEASE_ALL_LOCKS()")
-                    .execute(&mut *connection)
-                    .await;
-                if released.is_err() {
-                    drop(connection.detach());
-                }
-            }
+            self.released = true;
+            leave(self.key, Arc::clone(&self.shared), std::mem::take(&mut self.held)).await;
             Ok(())
         }
     }
 
     impl Drop for Session {
-        /// A session dropped with its locks, after an error or a rollback, closes: the server then
-        /// releases its locks, and no pooled session keeps one.
+        /// A write that ends without its release, after an error or a rollback, releases its
+        /// locks in the background.
         fn drop(&mut self) {
-            if let Some(connection) = self.connection.take() {
-                drop(connection.detach());
+            if self.released {
+                return;
+            }
+            let (key, shared, held) = (self.key, Arc::clone(&self.shared), std::mem::take(&mut self.held));
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn(leave(key, shared, held))),
+                // Without a runtime, close the session: the server drops every lock it holds.
+                Err(_) => {
+                    if let Ok(mut connection) = shared.connection.try_lock()
+                        && let Some(connection) = connection.take()
+                    {
+                        drop(connection.detach());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shared session of the transaction connection `key`, counting one more write on it.
+    fn join(key: i64) -> Option<Arc<Shared>> {
+        let mut registry = registry();
+        let (shared, users) = registry.get_mut(&key)?;
+        *users += 1;
+        Some(Arc::clone(shared))
+    }
+
+    /// Releases `held` on `shared`, and counts one write fewer on it. The last write releases
+    /// anything left and lets the session go back to its pool.
+    async fn leave(key: i64, shared: Arc<Shared>, held: Vec<String>) {
+        {
+            let mut connection = shared.connection.lock().await;
+            for name in &held {
+                let Some(session) = connection.as_mut() else {
+                    break;
+                };
+                let released = sqlx::query("SELECT RELEASE_LOCK(CONCAT('nestedset:', SHA1(?)))")
+                    .bind(name)
+                    .execute(&mut **session)
+                    .await;
+                if released.is_err() {
+                    // A session that can't release closes, which releases its locks.
+                    if let Some(session) = connection.take() {
+                        drop(session.detach());
+                    }
+                }
+            }
+        }
+        let last = {
+            let mut registry = registry();
+            match registry.get_mut(&key) {
+                Some((current, users)) if Arc::ptr_eq(current, &shared) => {
+                    *users -= 1;
+                    let last = *users == 0;
+                    if last {
+                        registry.remove(&key);
+                    }
+                    last
+                }
+                _ => false,
+            }
+        };
+        if last {
+            let mut connection = shared.connection.lock().await;
+            if let Some(session) = connection.as_mut()
+                && sqlx::query("SELECT RELEASE_ALL_LOCKS()")
+                    .execute(&mut **session)
+                    .await
+                    .is_err()
+                && let Some(session) = connection.take()
+            {
+                drop(session.detach());
             }
         }
     }
@@ -293,7 +429,7 @@ mod mysql {
             _ => connection.name().to_owned(),
         };
         let pools = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut pools = pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pools = pools.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pool) = pools.get(&key) {
             return Ok(pool.clone());
         }
