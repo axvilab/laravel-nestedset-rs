@@ -6,6 +6,7 @@ use laravel::db::{Builder, Condition, IntoExpr, col};
 use laravel::model::{__query, Column, CreateBuilder, Model};
 
 use crate::arrange::{self, Arrangement};
+use crate::chain;
 use crate::check::{self, TreeReport};
 use crate::ops::{self, NewPlace, Place};
 use crate::scope::Scope;
@@ -190,6 +191,102 @@ pub trait NestedSet: Model {
             .order_by(Self::lft_column().asc())
     }
 
+    /// The nodes this node may move under: every node of its tree except itself and its
+    /// subtree, in tree order. Feed it to the parent `<select>` of an edit form, so nobody can pick
+    /// a node below the one they edit:
+    ///
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::NestedSet;
+    /// # #[model]
+    /// # pub struct Category {
+    /// #     pub id: i64,
+    /// #     pub name: String,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Category {
+    /// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+    /// # }
+    /// use laravel_nestedset::IntoTree;
+    ///
+    /// # async fn example(category: Category) -> laravel::Result<()> {
+    /// let options: Vec<(String, i64)> = category
+    ///     .allowed_parents()
+    ///     .get()
+    ///     .await?
+    ///     .into_flat_tree_with_depth()
+    ///     .into_iter()
+    ///     .map(|(node, depth)| (format!("{}{}", "— ".repeat(depth), node.name), node.id))
+    ///     .collect();
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn allowed_parents(&self) -> Builder<Self> {
+        self.tree_query()
+            .filter(!Self::where_descendant_or_self(self))
+            .order_by(Self::lft_column().asc())
+    }
+
+    /// The values of `column` from the root down to this node, joined by `separator`: a slug
+    /// path such as `shop/phones/android`, or breadcrumbs as text.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the query fails.
+    fn path(
+        &self,
+        column: Column<Self, String>,
+        separator: &str,
+    ) -> impl Future<Output = laravel::Result<String>> + Send {
+        let values = self.ancestors_and_self().pluck(column);
+        let separator = separator.to_owned();
+        async move { Ok(values.await?.join(&separator)) }
+    }
+
+    /// The node at a slug path such as `shop/phones/android`: a root whose `column` is `shop`,
+    /// its child `phones`, and that one's child `android`. One query, for the nodes whose
+    /// `column` is one of the segments. `None` when no node is at the path. In a scoped table,
+    /// the first tree with a match wins; use [`find_by_path_below`](Self::find_by_path_below)
+    /// from a root to stay in one tree.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the query fails.
+    fn find_by_path(
+        column: Column<Self, String>,
+        path: &str,
+    ) -> impl Future<Output = laravel::Result<Option<Self>>> + Send {
+        let segments = segments(path);
+        let query = __query::<Self>()
+            .filter(column.is_in(segments.clone()))
+            .order_by(Self::lft_column().asc());
+        async move { Ok(walk(&query.get().await?, column, &segments, None)) }
+    }
+
+    /// The node at a slug path below this one: `phones/android` from the `shop` node.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the query fails.
+    fn find_by_path_below(
+        &self,
+        column: Column<Self, String>,
+        path: &str,
+    ) -> impl Future<Output = laravel::Result<Option<Self>>> + Send {
+        let segments = segments(path);
+        let query = __query::<Self>()
+            .filter(Self::where_descendant_of(self) & column.is_in(segments.clone()))
+            .order_by(Self::lft_column().asc());
+        let start = Some(self.node_key().clone());
+        async move { Ok(walk(&query.get().await?, column, &segments, start)) }
+    }
+
     /// Matches the nodes below `node`, in its tree. Combine it with any other condition:
     ///
     /// ```no_run
@@ -220,31 +317,84 @@ pub trait NestedSet: Model {
     /// ```
     #[must_use]
     fn where_descendant_of(node: &Self) -> Condition {
-        node.scope().condition() & Self::lft_column().gt(node.lft()) & Self::rgt_column().lt(node.rgt())
+        // Below a node, every left bound lies between the node's bounds: both ends on the same
+        // indexed column let the database read just the subtree's part of the index.
+        node.scope().condition() & Self::lft_column().gt(node.lft()) & Self::lft_column().lt(node.rgt())
     }
 
     /// Matches `node` and the nodes below it.
     #[must_use]
     fn where_descendant_or_self(node: &Self) -> Condition {
-        node.scope().condition() & Self::lft_column().ge(node.lft()) & Self::rgt_column().le(node.rgt())
+        node.scope().condition() & Self::lft_column().between(node.lft(), node.rgt())
     }
 
     /// Matches the nodes above `node`.
     #[must_use]
     fn where_ancestor_of(node: &Self) -> Condition {
-        node.scope().condition() & Self::lft_column().lt(node.lft()) & Self::rgt_column().gt(node.rgt())
+        match chain::chain_start(node, false) {
+            Some(start) => chain::chain::<Self>(&chain::chain_keys([start])),
+            None => node.scope().condition() & Self::lft_column().lt(node.lft()) & Self::rgt_column().gt(node.rgt()),
+        }
     }
 
     /// Matches `node` and the nodes above it.
     #[must_use]
     fn where_ancestor_or_self(node: &Self) -> Condition {
-        node.scope().condition() & Self::lft_column().le(node.lft()) & Self::rgt_column().ge(node.rgt())
+        match chain::chain_start(node, true) {
+            Some(start) => chain::chain::<Self>(&chain::chain_keys([start])),
+            None => node.scope().condition() & Self::lft_column().le(node.lft()) & Self::rgt_column().ge(node.rgt()),
+        }
     }
 
     /// Matches the direct children of `node`.
     #[must_use]
     fn where_child_of(node: &Self) -> Condition {
         node.scope().condition() & Self::parent_column().eq(node.node_key().clone())
+    }
+
+    /// Matches the rows of another table that point at `node` or at any node below it: every
+    /// product of a category and its subcategories, in one query of the products.
+    ///
+    /// ```no_run
+    /// # use laravel::model::{Column, model};
+    /// # use laravel_nestedset::NestedSet;
+    /// # #[model]
+    /// # pub struct Category {
+    /// #     pub id: i64,
+    /// #     #[default]
+    /// #     pub lft: i64,
+    /// #     #[default]
+    /// #     pub rgt: i64,
+    /// #     pub parent_id: Option<i64>,
+    /// # }
+    /// # impl NestedSet for Category {
+    /// #     fn lft_column() -> Column<Self, i64> { Category::lft }
+    /// #     fn rgt_column() -> Column<Self, i64> { Category::rgt }
+    /// #     fn parent_column() -> Column<Self, Option<i64>> { Category::parent_id }
+    /// # }
+    /// # #[model]
+    /// # pub struct Product {
+    /// #     pub id: i64,
+    /// #     pub category_id: i64,
+    /// #     pub price: i64,
+    /// # }
+    /// # async fn example(phones: Category) -> laravel::Result<()> {
+    /// let cheap_phones = Product::query()
+    ///     .filter(Category::where_in_subtree(&phones, Product::category_id) & Product::price.lt(300))
+    ///     .get()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    fn where_in_subtree<R, T>(node: &Self, foreign_key: Column<R, T>) -> Condition
+    where
+        T: Send + Sync + 'static,
+    {
+        let keys = laravel::db::table(Self::META.table)
+            .select([Self::META.key.name()])
+            .filter(Self::where_descendant_or_self(node));
+        foreign_key.is_in(keys)
     }
 
     /// Matches roots.
@@ -891,4 +1041,35 @@ where
     }
     *parent = ops::reload_fresh(parent).await?;
     Ok(())
+}
+
+/// The non-empty segments of a slash-separated path.
+fn segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Follows `segments` down from the children of `start` (the roots when `None`) through
+/// `candidates`, which are in tree order.
+fn walk<M: NestedSet>(
+    candidates: &[M],
+    column: Column<M, String>,
+    segments: &[String],
+    start: Option<M::Key>,
+) -> Option<M> {
+    if segments.is_empty() {
+        return None;
+    }
+    let mut parent = start;
+    let mut found = None;
+    for segment in segments {
+        let next = candidates
+            .iter()
+            .find(|node| column.get(node) == segment && node.parent_key() == parent.as_ref())?;
+        parent = Some(next.node_key().clone());
+        found = Some(next);
+    }
+    found.cloned()
 }

@@ -61,6 +61,41 @@ impl NestedSet for MenuItem {
     }
 }
 
+/// A tree with UUID keys.
+#[model]
+pub struct Tag {
+    pub id: laravel::str::Uuid,
+    pub name: String,
+    #[default]
+    pub lft: i64,
+    #[default]
+    pub rgt: i64,
+    pub parent_id: Option<laravel::str::Uuid>,
+}
+
+impl NestedSet for Tag {
+    fn lft_column() -> Column<Self, i64> {
+        Tag::lft
+    }
+
+    fn rgt_column() -> Column<Self, i64> {
+        Tag::rgt
+    }
+
+    fn parent_column() -> Column<Self, Option<laravel::str::Uuid>> {
+        Tag::parent_id
+    }
+}
+
+/// Rows of another table that point at tree nodes.
+#[model]
+pub struct Product {
+    pub id: i64,
+    pub category_id: i64,
+    pub name: String,
+    pub published: bool,
+}
+
 /// A tree that stores each node's depth.
 #[model]
 pub struct Folder {
@@ -108,6 +143,25 @@ pub async fn create_tables() -> laravel::Result<()> {
     connection.schema().drop_if_exists("categories").await?;
     connection.schema().drop_if_exists("menu_items").await?;
     connection.schema().drop_if_exists("folders").await?;
+    connection.schema().drop_if_exists("products").await?;
+    connection.schema().drop_if_exists("tags").await?;
+    connection
+        .schema()
+        .create("tags", |table| {
+            table.uuid("id").primary();
+            table.string("name");
+            table.nested_set_uuid();
+        })
+        .await?;
+    connection
+        .schema()
+        .create("products", |table| {
+            table.id();
+            table.big_integer("category_id");
+            table.string("name");
+            table.boolean("published");
+        })
+        .await?;
     connection
         .schema()
         .create("folders", |table| {

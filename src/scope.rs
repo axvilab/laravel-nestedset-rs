@@ -39,6 +39,7 @@ type Setter<M> = Box<dyn Fn(CreateBuilder<M>) -> CreateBuilder<M> + Send + Sync>
 pub struct Scope<M: Model> {
     conditions: Vec<Condition>,
     setters: Vec<Setter<M>>,
+    names: Vec<&'static str>,
     key: String,
 }
 
@@ -49,6 +50,7 @@ impl<M: Model> Scope<M> {
         Self {
             conditions: Vec::new(),
             setters: Vec::new(),
+            names: Vec::new(),
             key: String::new(),
         }
     }
@@ -61,6 +63,7 @@ impl<M: Model> Scope<M> {
         T: ComparableTo<T> + FillValue<T>,
     {
         self.conditions.push(column.eq(value.clone()));
+        self.names.push(column.name());
         let owned = value.clone();
         self.setters
             .push(Box::new(move |create| create.set(column, owned.clone())));
@@ -81,6 +84,11 @@ impl<M: Model> Scope<M> {
             query = query.filter(condition.clone());
         }
         query
+    }
+
+    /// The names of the scope's columns.
+    pub(crate) fn names(&self) -> &[&'static str] {
+        &self.names
     }
 
     /// Gives a create the scope's values.

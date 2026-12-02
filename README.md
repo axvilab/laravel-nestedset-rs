@@ -19,22 +19,26 @@ tree, so concurrent writers can't corrupt it.
   - [Tree conditions in any query](#tree-conditions-in-any-query)
   - [By key, without loading the node](#by-key-without-loading-the-node)
   - [Relatives of a whole list, without N+1](#relatives-of-a-whole-list-without-n1)
+  - [Products of a category and its subcategories](#products-of-a-category-and-its-subcategories)
+  - [Slug paths](#slug-paths)
 - [Building a tree for JSON and templates](#building-a-tree-for-json-and-templates)
+- [Admin forms: the parent select](#admin-forms-the-parent-select)
 - [Saving a drag-and-drop tree editor](#saving-a-drag-and-drop-tree-editor)
+- [Reacting to changes](#reacting-to-changes)
 - [Several trees in one table: site menus](#several-trees-in-one-table-site-menus)
 - [Storing the depth](#storing-the-depth)
 - [Checking and fixing a tree](#checking-and-fixing-a-tree)
 - [Concurrency](#concurrency)
 - [Performance](#performance)
 - [Nested set, adjacency list, or closure table?](#nested-set-adjacency-list-or-closure-table)
-- [Custom column names](#custom-column-names)
+- [Custom column names and UUID keys](#custom-column-names-and-uuid-keys)
 - [Testing](#testing)
 
 ## Installation
 
 ```toml
 [dependencies]
-laravel-nestedset = "0.2"
+laravel-nestedset = "0.3"
 ```
 
 The package uses the database driver your application enables on `laravel-rust`: SQLite,
@@ -307,6 +311,52 @@ for result in &results {
 [`TreeNode`](#building-a-tree-for-json-and-templates): two queries for every menu of a site,
 for example. Both serialize, with `ancestors` or `children` next to the model's fields.
 
+### Products of a category and its subcategories
+
+`where_in_subtree` matches the rows of another table that point at a node or at any node below
+it. It's a condition on the other model's query, so filter, sort, and paginate as usual:
+
+```rust
+let phones_on_sale = Product::query()
+    .filter(Category::where_in_subtree(&phones, Product::category_id) & Product::on_sale.eq(true))
+    .order_by(Product::price.asc())
+    .get()
+    .await?;
+```
+
+For a menu with counts, `with_subtree_counts` counts them for a whole list of nodes in one query,
+and `with_subtree_counts_where` counts only the rows a condition matches:
+
+```rust
+let menu = Category::roots()
+    .get()
+    .await?
+    .with_subtree_counts_where(Product::category_id, Product::published.eq(true))
+    .await?;
+
+for entry in &menu {
+    println!("{} ({})", entry.node.name, entry.count); // Phones (124)
+}
+```
+
+Each `WithCount` serializes as the node's fields plus `count`.
+
+### Slug paths
+
+For URLs such as `/catalog/shop/phones/android`, build the path from a column and find a node by
+it:
+
+```rust
+android.path(Category::slug, "/").await?;            // "shop/phones/android"
+android.path(Category::name, " › ").await?;          // "Shop › Phones › Android"
+
+Category::find_by_path(Category::slug, "shop/phones/android").await?; // Some(android)
+shop.find_by_path_below(Category::slug, "phones/android").await?;     // the same, from a node
+```
+
+`find_by_path` reads only the nodes whose column matches a segment, in one query, and checks that
+they chain from a root down. A wrong segment anywhere gives `None`.
+
 ## Building a tree for JSON and templates
 
 `into_tree` nests a list of nodes, such as a query's result, under their parents:
@@ -347,6 +397,28 @@ Siblings keep the order of the list.
 let options = Category::query().scope(Category::default_order).get().await?.into_flat_tree();
 ```
 
+## Admin forms: the parent select
+
+`allowed_parents` lists the nodes a node may move under: its whole tree except itself and its
+subtree. `into_flat_tree_with_depth` puts them in tree order with each one's depth, ready to
+indent:
+
+```rust
+use laravel_nestedset::IntoTree;
+
+let options: Vec<(String, i64)> = category
+    .allowed_parents()
+    .get()
+    .await?
+    .into_flat_tree_with_depth()
+    .into_iter()
+    .map(|(node, depth)| (format!("{}{}", "— ".repeat(depth), node.name), node.id))
+    .collect();
+```
+
+Nobody can pick a node below the one they edit, and if they send one anyway, the move fails with
+`NestedSetError::MoveIntoOwnSubtree`.
+
 ## Saving a drag-and-drop tree editor
 
 Tree editors on the frontend send the whole new arrangement as nested ids. `arrange` applies it
@@ -367,6 +439,26 @@ you can build one in Rust with `Arrangement::new(id).children([...])`. Every lis
 in one tree. Nodes the list leaves out keep their parent and come after the listed siblings, so
 an editor may send just the part it changed. A node listed twice, a missing node, or a node
 listed below itself fails the call, and nothing changes.
+
+## Reacting to changes
+
+Every write dispatches `TreeChanged` once it commits: after `create_*`, every move,
+`delete_subtree`, `arrange`, and a `fix_tree` that changed rows. A listener can drop a cached menu:
+
+```rust
+use laravel::event::{Event, listener};
+use laravel_nestedset::{TreeChange, TreeChanged};
+
+#[listener]
+async fn forget_the_menu(event: Event<TreeChanged>) {
+    if event.is_for::<Category>() {
+        // Drop the cached category menu...
+    }
+}
+```
+
+The event carries the `change` (`Created`, `Moved`, `Deleted`, `Arranged`, or `Fixed`) and, for a
+single node, its `key`.
 
 ## Several trees in one table: site menus
 
@@ -502,21 +594,38 @@ sequences of every operation, checking the tree after each step.
 
 ## Performance
 
-Criterion benchmarks on trees with ten children per node (`cargo bench`), on SQLite in Docker on
-a developer machine. Your numbers will differ; the proportions are what matter.
+Every query is built to stay on an index:
 
-| Operation | 10,000 nodes | 100,000 nodes |
+- A subtree is a range on `lft` with both ends set, so the database reads just that part of the
+  index, whatever the size of the table.
+- With integer keys, ancestors follow `parent_id` in one recursive query: one primary key lookup
+  per level, instead of a scan of every node to the left that the bounds alone need.
+- Children, siblings, and roots use the `parent_id` index; a new root reads the last bound from
+  the roots only.
+- Writes shift bounds in one `UPDATE` per operation, and `fix_tree` and `arrange` write a
+  thousand rows per statement.
+
+Criterion benchmarks (`cargo bench`, or `NESTEDSET_BENCH_URL=postgres://...` for PostgreSQL) on a
+tree of 100,000 nodes with ten children per node, in Docker on a developer machine. Your numbers
+will differ; the proportions are what matter.
+
+| Operation, 100,000 nodes | SQLite | PostgreSQL |
 | --- | --- | --- |
-| `children` | 0.12 ms | 0.12 ms |
-| `descendants().count()` of a tenth of the tree | 0.38 ms | 3.9 ms |
-| `ancestors` of a leaf | 0.59 ms | 6.3 ms |
-| `create_child` in the middle of the tree | 9.2 ms | 68 ms |
-| Move a 111-node subtree across the tree | 15 ms | 141 ms |
-| `check_tree` | 26 ms | 251 ms |
-| `fix_tree` on a table with only `parent_id` | 0.29 s | 2.6 s |
+| `children` | 0.18 ms | 0.35 ms |
+| `ancestors` of a leaf | 0.15 ms | 0.40 ms |
+| `with_ancestors` of 20 nodes | 0.24 ms | 0.56 ms |
+| `descendants` of a second-level node: 1,110 rows | 2.1 ms | 2.1 ms |
+| `descendants().count()` of a tenth of the tree | 0.62 ms | 1.9 ms |
+| `create_child` in the middle of the tree | 75 ms | 560 ms |
+| Move a 1,111-node subtree across the tree | 133 ms | 80–180 ms |
+| `check_tree` | 261 ms | 159 ms |
+| `fix_tree` on a table with only `parent_id` | 1.5 s | 4–6 s |
 
-Reads stay fast as the tree grows. Writes in the middle shift the bounds of every node to their
-right, about half the table here, in one `UPDATE`: the price a nested set pays for its reads.
+Reads stay under a few milliseconds as the tree grows. A write in the middle shifts the bounds of
+every node to its right, about half the table here: the price a nested set pays for its reads.
+PostgreSQL pays more for it, because it writes a new version of every changed row, so keep
+frequent writes near the end of a tree, or prefer a nested set for trees that are read far more
+than they change: categories, menus, documentation.
 
 ## Nested set, adjacency list, or closure table?
 
@@ -532,7 +641,7 @@ right, about half the table here, in one `UPDATE`: the price a nested set pays f
 Nested sets pay on writes to make reads cheap, which suits trees that are read on every page and
 edited from an admin panel.
 
-## Custom column names
+## Custom column names and UUID keys
 
 The bound and parent columns can have any names: map the fields and return them from
 `lft_column`, `rgt_column`, and `parent_column`. For a table whose bounds are `_lft` and `_rgt`:
@@ -548,6 +657,11 @@ pub struct Category {
     pub parent_id: Option<i64>,
 }
 ```
+
+Models with UUID keys work too: their `parent_id` is a UUID, which `table.nested_set_uuid()`
+adds instead of `nested_set()`. Integer keys get two extra speedups, described under
+[Performance](#performance): ancestors through a recursive query, and batched writes in
+`fix_tree` and `arrange`.
 
 ## Testing
 

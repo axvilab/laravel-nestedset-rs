@@ -11,7 +11,7 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, values};
 use laravel::model::{Column, model};
 use laravel::testing::prelude::*;
-use laravel_nestedset::{NestedSet, NestedSetBlueprint};
+use laravel_nestedset::{LoadRelatives, NestedSet, NestedSetBlueprint};
 
 #[model]
 pub struct Category {
@@ -96,6 +96,18 @@ async fn seed(size: i64) -> laravel::Result<()> {
     for chunk in rows.chunks(400) {
         db::table("categories").insert(chunk.to_vec()).await?;
     }
+    // The rows carry their ids, so PostgreSQL's sequence has to catch up for later inserts.
+    if connection.driver() == db::Driver::Postgres {
+        db::query!("SELECT setval(pg_get_serial_sequence('categories', 'id'), (SELECT MAX(id) FROM categories))")
+            .select()
+            .await?;
+    }
+    // Fresh tables have no planner statistics yet; a real database does.
+    if matches!(connection.driver(), db::Driver::MySql | db::Driver::MariaDb) {
+        db::query!("ANALYZE TABLE categories").select().await?;
+    } else {
+        db::query!("ANALYZE categories").statement().await?;
+    }
     Ok(())
 }
 
@@ -135,6 +147,24 @@ fn benches(c: &mut Criterion) {
                 })
             });
         });
+        group.bench_function(BenchmarkId::new("descendants of a second-level node", size), |b| {
+            b.iter_custom(|iters| {
+                timed(&runtime, &app, iters, async |_| {
+                    let node = find(12).await?;
+                    black_box(node.descendants().get().await?);
+                    Ok(())
+                })
+            });
+        });
+        group.bench_function(BenchmarkId::new("with_ancestors of 20 leaves", size), |b| {
+            b.iter_custom(|iters| {
+                timed(&runtime, &app, iters, async |_| {
+                    let leaves = Category::query().filter(Category::id.gt(size - 20)).get().await?;
+                    black_box(leaves.with_ancestors().await?);
+                    Ok(())
+                })
+            });
+        });
         group.bench_function(BenchmarkId::new("ancestors of a leaf", size), |b| {
             b.iter_custom(|iters| {
                 timed(&runtime, &app, iters, async |_| {
@@ -163,8 +193,9 @@ fn benches(c: &mut Criterion) {
                 })
             });
         });
-        // Node 12 has 111 nodes in its subtree; it moves between two far parents and back.
-        group.bench_function(BenchmarkId::new("move a 111-node subtree", size), |b| {
+        // Node 12 is on the second level: 111 nodes below it in the small tree, 1,110 in the large
+        // one. It moves between two far parents and back.
+        group.bench_function(BenchmarkId::new("move a second-level subtree", size), |b| {
             b.iter_custom(|iters| {
                 timed(&runtime, &app, iters, async |iter| {
                     let mut node = find(12).await?;

@@ -62,6 +62,10 @@ pub trait IntoTree<M> {
 
     /// Lists every node right before its children, without nesting them. Handy for a `<select>` of categories indented by depth.
     fn into_flat_tree(self) -> Vec<M>;
+
+    /// [`into_flat_tree`](Self::into_flat_tree) with each node's depth in the built tree: `0`
+    /// for the nodes at its top. The depth to indent a `<select>` option by.
+    fn into_flat_tree_with_depth(self) -> Vec<(M, usize)>;
 }
 
 impl<M: NestedSet> IntoTree<M> for Vec<M> {
@@ -73,15 +77,22 @@ impl<M: NestedSet> IntoTree<M> for Vec<M> {
     }
 
     fn into_flat_tree(self) -> Vec<M> {
+        self.into_flat_tree_with_depth()
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect()
+    }
+
+    fn into_flat_tree_with_depth(self) -> Vec<(M, usize)> {
         let (mut slots, tops, children) = link(self);
         let mut flat = Vec::with_capacity(slots.len());
-        let mut stack: Vec<usize> = tops.into_iter().rev().collect();
-        while let Some(index) = stack.pop() {
+        let mut stack: Vec<(usize, usize)> = tops.into_iter().rev().map(|index| (index, 0)).collect();
+        while let Some((index, depth)) = stack.pop() {
             if let Some(node) = slots[index].take() {
-                flat.push(node);
+                flat.push((node, depth));
             }
             if let Some(below) = children.get(&index) {
-                stack.extend(below.iter().rev());
+                stack.extend(below.iter().rev().map(|&child| (child, depth + 1)));
             }
         }
         flat

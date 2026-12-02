@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::write_rebuilt;
 use crate::error::NestedSetError;
+use crate::event::{TreeChange, changed};
 use crate::node::NestedSet;
 use crate::ops::{connection, find, lock_roots, lock_tree};
 
@@ -128,7 +129,9 @@ where
                     None => node.parent_key().cloned(),
                 })
                 .collect();
-            write_rebuilt(&nodes, &parents).await
+            let changed_rows = write_rebuilt(&nodes, &parents).await?;
+            changed::<M>(TreeChange::Arranged, None).await?;
+            Ok(changed_rows)
         })
         .await
 }

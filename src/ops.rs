@@ -5,6 +5,7 @@ use laravel::db::{self, AnyConnection, AnyTransaction, Driver, IntoExpr, Values,
 use laravel::model::{__query, CreateBuilder, Model};
 
 use crate::error::NestedSetError;
+use crate::event::{TreeChange, changed};
 use crate::node::NestedSet;
 use crate::scope::Scope;
 
@@ -64,9 +65,10 @@ pub(crate) async fn create_root<M: NestedSet>(create: CreateBuilder<M>) -> larav
             let node = with_depth(create.set(M::lft_column(), 0).set(M::rgt_column(), 0), 0).await?;
             let scope = node.scope();
             lock_tree::<M>(tx, &scope).await?;
+            // The last bound of a tree is its last root's: reading only roots uses the parent index.
             let last = scope
                 .apply(__query::<M>())
-                .filter(M::META.key.ne(node.node_key().clone()))
+                .filter(M::where_root() & M::META.key.ne(node.node_key().clone()))
                 .max::<i64>(M::rgt_column())
                 .await?
                 .unwrap_or(0);
@@ -78,6 +80,7 @@ pub(crate) async fn create_root<M: NestedSet>(create: CreateBuilder<M>) -> larav
                 .filter(M::META.key.eq(node.node_key().clone()))
                 .update_values(untouched::<M>(values))
                 .await?;
+            changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
             reload::<M>(node.node_key()).await
         })
         .await
@@ -113,6 +116,7 @@ where
                 .set(M::rgt_column(), position + 1)
                 .set(M::parent_column(), parent);
             let node = with_depth(create, depth).await?;
+            changed::<M>(TreeChange::Created, Some(node.node_key())).await?;
             let fresh = reload::<M>(&key).await?;
             Ok((node, fresh))
         })
@@ -151,7 +155,11 @@ where
 
             let (position, parent, depth) = match &target_key {
                 None => {
-                    let last = scope.apply(__query::<M>()).max::<i64>(M::rgt_column()).await?;
+                    let last = scope
+                        .apply(__query::<M>())
+                        .filter(M::where_root())
+                        .max::<i64>(M::rgt_column())
+                        .await?;
                     (last.unwrap_or(0) + 1, None, 0)
                 }
                 Some(target_key) => {
@@ -184,6 +192,7 @@ where
                     .update_values(untouched::<M>(Values::new().set(name, parent)))
                     .await?;
             }
+            changed::<M>(TreeChange::Moved, Some(&key)).await?;
             let moved = reload::<M>(&key).await?;
             let shift = depth - stored_depth(&fresh);
             if let Some(column) = M::depth_column()
@@ -220,6 +229,7 @@ pub(crate) async fn delete_subtree<M: NestedSet>(node: &M) -> laravel::Result<u6
                 .delete()
                 .await?;
             shift::<M>(tx.driver(), &scope, rgt + 1, -(rgt - lft + 1)).await?;
+            changed::<M>(TreeChange::Deleted, Some(&key)).await?;
             Ok(deleted)
         })
         .await
@@ -302,7 +312,7 @@ pub(crate) fn untouched<M: Model>(values: Values) -> Values {
 }
 
 /// Quotes a column name for `driver`.
-fn quote(driver: Driver, name: &str) -> String {
+pub(crate) fn quote(driver: Driver, name: &str) -> String {
     match driver {
         Driver::MySql | Driver::MariaDb => format!("`{}`", name.replace('`', "``")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),

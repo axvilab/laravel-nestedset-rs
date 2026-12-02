@@ -2,10 +2,12 @@ mod support;
 
 use laravel::db;
 use laravel::testing::prelude::*;
-use laravel_nestedset::{Arrangement, IntoTree, LoadRelatives, NestedSet, NewNode};
+use laravel_nestedset::{Arrangement, IntoTree, LoadRelatives, NestedSet, NewNode, TreeChange, TreeChanged};
 use serde_json::json;
 
-use crate::support::{Category, Folder, MenuItem, assert_valid, create_tables, on_each_database, statements};
+use crate::support::{
+    Category, Folder, MenuItem, Product, Tag, assert_valid, create_tables, on_each_database, statements,
+};
 
 /// Builds this shop and returns it by name:
 ///
@@ -658,6 +660,219 @@ async fn refuses_impossible_arrangements(app: Application) -> laravel::Result<()
     .await
 }
 
+async fn counts_and_finds_related_rows_in_subtrees(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            shop,
+            phones,
+            android,
+            iphone,
+            laptops,
+            blog,
+            ..
+        } = catalog().await?;
+        for (category, name, published) in [
+            (android.id, "Pixel", true),
+            (android.id, "Galaxy", false),
+            (iphone.id, "iPhone 17", true),
+            (phones.id, "Case", true),
+            (laptops.id, "ThinkPad", true),
+        ] {
+            Product::create()
+                .category_id(category)
+                .name(name)
+                .published(published)
+                .await?;
+        }
+
+        let in_phones = Product::query()
+            .filter(Category::where_in_subtree(&phones, Product::category_id) & Product::published.eq(true))
+            .get()
+            .await?;
+        let mut names: Vec<String> = in_phones.into_iter().map(|product| product.name).collect();
+        names.sort();
+        assert_eq!(names, ["Case", "Pixel", "iPhone 17"]);
+
+        let nodes = vec![
+            shop.clone(),
+            phones.clone(),
+            android.clone(),
+            laptops.clone(),
+            blog.clone(),
+        ];
+        let (counts, sql) = statements(async || nodes.with_subtree_counts(Product::category_id).await).await?;
+        assert_eq!(sql.len(), 1, "one query for the list: {sql:#?}");
+        let counts: Vec<(String, u64)> = counts.into_iter().map(|entry| (entry.node.name, entry.count)).collect();
+        assert_eq!(
+            counts,
+            [
+                ("Shop".into(), 5),
+                ("Phones".into(), 4),
+                ("Android".into(), 2),
+                ("Laptops".into(), 1),
+                ("Blog".into(), 0),
+            ]
+        );
+
+        let published = vec![shop, android]
+            .with_subtree_counts_where(Product::category_id, Product::published.eq(true))
+            .await?;
+        let json = serde_json::to_value(&published)?;
+        assert_eq!(
+            (json[0]["name"].clone(), json[0]["count"].clone()),
+            (json!("Shop"), json!(4))
+        );
+        assert_eq!(json[1]["count"], json!(1));
+
+        // A scoped table counts inside each tree only. Its keys overlap the categories', so the
+        // products start over.
+        Product::query().delete().await?;
+        let mut header = MenuItem::create_root(MenuItem::create().menu_id(1).title("Header")).await?;
+        let mut footer = MenuItem::create_root(MenuItem::create().menu_id(2).title("Footer")).await?;
+        let blog_link = header.create_child(MenuItem::create().menu_id(1).title("Blog")).await?;
+        footer
+            .create_child(MenuItem::create().menu_id(2).title("About"))
+            .await?;
+        Product::create()
+            .category_id(blog_link.id)
+            .name("Post")
+            .published(true)
+            .await?;
+        let menus = MenuItem::roots()
+            .get()
+            .await?
+            .with_subtree_counts_where(Product::category_id, Product::published.eq(true))
+            .await?;
+        let counts: Vec<(String, u64)> = menus.into_iter().map(|entry| (entry.node.title, entry.count)).collect();
+        assert_eq!(counts, [("Header".into(), 1), ("Footer".into(), 0)]);
+        Ok(())
+    })
+    .await
+}
+
+async fn finds_nodes_by_path_and_lists_allowed_parents(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let Catalog {
+            shop, phones, android, ..
+        } = catalog().await?;
+
+        assert_eq!(android.path(Category::name, "/").await?, "Shop/Phones/Android");
+        assert_eq!(android.path(Category::name, " › ").await?, "Shop › Phones › Android");
+
+        let found = Category::find_by_path(Category::name, "/Shop/Phones/Android/").await?;
+        assert_eq!(found.map(|node| node.id), Some(android.id));
+        assert!(Category::find_by_path(Category::name, "Shop/Android").await?.is_none());
+        assert!(
+            Category::find_by_path(Category::name, "Phones").await?.is_none(),
+            "paths start at a root"
+        );
+        assert!(Category::find_by_path(Category::name, "").await?.is_none());
+        let below = shop.find_by_path_below(Category::name, "Phones/iPhone").await?;
+        assert_eq!(below.map(|node| node.name), Some("iPhone".into()));
+
+        let allowed = phones.allowed_parents().get().await?;
+        assert_eq!(names(allowed), ["Shop", "Laptops", "Tablets", "Blog"]);
+
+        let options: Vec<(String, usize)> = Category::query()
+            .scope(Category::default_order)
+            .get()
+            .await?
+            .into_flat_tree_with_depth()
+            .into_iter()
+            .map(|(node, depth)| (node.name, depth))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("Shop".into(), 0),
+                ("Phones".into(), 1),
+                ("Android".into(), 2),
+                ("iPhone".into(), 2),
+                ("Laptops".into(), 1),
+                ("Tablets".into(), 1),
+                ("Blog".into(), 0),
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn dispatches_tree_changed_after_each_write(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let events = laravel::event::fake();
+        let key = |node: &Category| Some(node.id.to_string());
+
+        let mut shop = Category::create_root(Category::create().name("Shop")).await?;
+        let mut phones = shop.create_child(Category::create().name("Phones")).await?;
+        let blog = Category::create_root(Category::create().name("Blog")).await?;
+        phones.append_to(&blog).await?;
+        Category::arrange(vec![Arrangement::new(blog.id), Arrangement::new(shop.id)]).await?;
+        assert_eq!(Category::fix_tree().await?, 0, "a valid tree: no Fixed event");
+        let phones_key = key(&phones);
+        phones.delete_subtree().await?;
+
+        let changes: Vec<(TreeChange, Option<String>)> = events
+            .dispatched::<TreeChanged>()
+            .into_iter()
+            .map(|event| {
+                assert!(event.is_for::<Category>() && !event.is_for::<MenuItem>());
+                (event.change, event.key.clone())
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (TreeChange::Created, key(&shop)),
+                (TreeChange::Created, phones_key.clone()),
+                (TreeChange::Created, key(&blog)),
+                (TreeChange::Moved, phones_key.clone()),
+                (TreeChange::Arranged, None),
+                (TreeChange::Deleted, phones_key),
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn works_with_uuid_keys(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let mut rust = Tag::create_root(Tag::create().name("Rust")).await?;
+        let mut web = rust.create_child(Tag::create().name("Web")).await?;
+        let axum = web.create_child(Tag::create().name("Axum")).await?;
+        let mut db = rust.create_child(Tag::create().name("Databases")).await?;
+        let php = Tag::create_root(Tag::create().name("PHP")).await?;
+
+        db.insert_before(&web).await?;
+        let tags = |rows: Vec<Tag>| rows.into_iter().map(|tag| tag.name).collect::<Vec<_>>();
+        assert_eq!(tags(Tag::ancestors_of(axum.id).await?), ["Rust", "Web"]);
+
+        Tag::arrange(vec![
+            Arrangement::new(php.id).children([Arrangement::new(web.id)]),
+            Arrangement::new(rust.id),
+        ])
+        .await?;
+        let all = Tag::query().scope(Tag::default_order).get().await?;
+        assert_valid(&all);
+        assert_eq!(tags(all), ["PHP", "Web", "Axum", "Rust", "Databases"]);
+
+        let id = db.id;
+        db::query!("UPDATE tags SET lft = 0, rgt = 0 WHERE id = {id}")
+            .update()
+            .await?;
+        assert!(Tag::check_tree().await?.is_broken());
+        assert!(Tag::fix_tree().await? > 0);
+        assert!(!Tag::check_tree().await?.is_broken());
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     moves_a_subtree_into_another_parent => "nestedset_move_parent",
     moves_to_every_place => "nestedset_move_places",
@@ -675,4 +890,8 @@ on_each_database! {
     keeps_the_depth_column_current => "nestedset_depth",
     arranges_a_tree_from_a_nested_list => "nestedset_arrange",
     refuses_impossible_arrangements => "nestedset_bad_arrange",
+    counts_and_finds_related_rows_in_subtrees => "nestedset_counts",
+    finds_nodes_by_path_and_lists_allowed_parents => "nestedset_paths",
+    dispatches_tree_changed_after_each_write => "nestedset_events",
+    works_with_uuid_keys => "nestedset_uuid",
 }

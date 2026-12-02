@@ -70,9 +70,11 @@
 //! take turns. See the [README](https://github.com/axvilab/laravel-nestedset-rs) for the guide.
 
 mod arrange;
+mod chain;
 mod check;
 mod commands;
 mod error;
+mod event;
 mod node;
 mod ops;
 mod relatives;
@@ -84,8 +86,9 @@ pub use crate::arrange::Arrangement;
 pub use crate::check::TreeReport;
 pub use crate::commands::NestedSetServiceProvider;
 pub use crate::error::NestedSetError;
+pub use crate::event::{TreeChange, TreeChanged};
 pub use crate::node::NestedSet;
-pub use crate::relatives::{LoadRelatives, WithAncestors};
+pub use crate::relatives::{LoadRelatives, WithAncestors, WithCount};
 pub use crate::schema::NestedSetBlueprint;
 pub use crate::scope::Scope;
 pub use crate::tree::{IntoTree, NewNode, TreeNode};

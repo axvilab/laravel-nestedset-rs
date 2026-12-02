@@ -29,6 +29,10 @@ pub trait NestedSetBlueprint {
     /// the scope columns, such as `["menu_id"]`, which the table must already define.
     fn nested_set_scoped(&mut self, scope: &[&str]);
 
+    /// [`nested_set`](Self::nested_set) for a model with a UUID key: `parent_id` is a nullable
+    /// UUID.
+    fn nested_set_uuid(&mut self);
+
     /// Drops what [`nested_set`](Self::nested_set) added.
     fn drop_nested_set(&mut self);
 
@@ -41,6 +45,14 @@ pub trait NestedSetBlueprint {
 impl NestedSetBlueprint for Blueprint {
     fn nested_set(&mut self) {
         self.nested_set_scoped(&[]);
+    }
+
+    fn nested_set_uuid(&mut self) {
+        self.big_integer("lft").default(0);
+        self.big_integer("rgt").default(0);
+        self.uuid("parent_id").nullable();
+        self.index(["lft", "rgt", "parent_id"]);
+        self.index("parent_id");
     }
 
     fn nested_set_scoped(&mut self, scope: &[&str]) {
