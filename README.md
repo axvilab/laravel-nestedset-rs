@@ -39,7 +39,7 @@ tree, so concurrent writers can't corrupt it.
 
 ```toml
 [dependencies]
-laravel-nestedset = "0.2"
+laravel-nestedset = "0.3"
 ```
 
 The package uses the database driver your application enables on `laravel-rust`: SQLite,
@@ -625,7 +625,7 @@ locks, so two replies in one thread don't wait for each other. Writes that don't
 again by themselves after a deadlock, up to three times. Enable the package's `mysql` feature for this:
 
 ```toml
-laravel-nestedset = { version = "0.2", features = ["mysql"] }
+laravel-nestedset = { version = "0.3", features = ["mysql"] }
 ```
 
 Without it, MySQL falls back to locking a tree's root rows with `FOR UPDATE`, which is correct
