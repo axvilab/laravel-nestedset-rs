@@ -269,8 +269,8 @@ macro_rules! on_each_database {
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub async fn fresh_database(url: &str, name: &str) -> laravel::Result<ConnectionConfig> {
     use laravel::config::database::Database;
+    use laravel::db::AssertSqlSafe;
     use laravel::db::DatabaseManager;
-    use laravel::db::sqlx::AssertSqlSafe;
 
     let (server, _) = url.rsplit_once('/').expect("the URL names a database");
     let force = if url.starts_with("postgres") {

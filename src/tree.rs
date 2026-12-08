@@ -126,15 +126,12 @@ fn build<M>(
     children: &HashMap<usize, Vec<usize>>,
 ) -> TreeNode<M> {
     let node = slots[index].take().expect("each node is built once");
-    let children = children
-        .get(&index)
-        .map(|below| {
-            below
-                .iter()
-                .map(|&child| build(child, depth + 1, slots, children))
-                .collect()
-        })
-        .unwrap_or_default();
+    let children = children.get(&index).map_or_else(Vec::new, |below| {
+        below
+            .iter()
+            .map(|&child| build(child, depth + 1, slots, children))
+            .collect()
+    });
     TreeNode { node, depth, children }
 }
 

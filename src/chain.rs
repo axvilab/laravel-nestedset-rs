@@ -1,7 +1,7 @@
 //! Ancestors through `parent_id`: a recursive query that reads one row per level, where the bounds
 //! alone make the database scan every node to the left of the start.
 
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Condition, Driver, Value};
 use laravel::model::Model;
 

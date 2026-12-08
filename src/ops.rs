@@ -1,7 +1,7 @@
 //! The writes: inserting, moving, and deleting nodes, each in a transaction that locks the tree.
 
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{self, AnyConnection, Driver, IntoExpr, Values, col};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{self, Connection, Driver, IntoExpr, Values, col};
 
 /// How many times a write without a create runs again after a deadlock.
 pub(crate) const ATTEMPTS: u32 = 3;
@@ -35,7 +35,7 @@ pub(crate) enum Place {
 }
 
 /// The connection the model's queries run on.
-pub(crate) fn connection<M: Model>() -> laravel::Result<AnyConnection> {
+pub(crate) fn connection<M: Model>() -> laravel::Result<Connection> {
     match M::META.connection {
         Some(name) => db::connection(name),
         None => db::default_connection(),

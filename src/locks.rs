@@ -7,7 +7,7 @@
 //! once the outermost transaction commits; its reads and writes then go by primary key, which
 //! locks rows without gaps.
 
-use laravel::db::{self, AnyTransaction, Builder, Condition, Driver, Values, col};
+use laravel::db::{self, Builder, Condition, Driver, Transaction, Values, col};
 use laravel::model::__query;
 
 use crate::node::NestedSet;
@@ -36,7 +36,7 @@ impl Locks {
             clippy::extra_unused_type_parameters
         )
     )]
-    pub(crate) async fn open<M: NestedSet>(tx: &mut AnyTransaction<'_>) -> laravel::Result<Self> {
+    pub(crate) async fn open<M: NestedSet>(tx: &mut Transaction<'_>) -> laravel::Result<Self> {
         let driver = tx.driver();
         Ok(Self {
             driver,
@@ -62,7 +62,7 @@ impl Locks {
 
     /// Makes every other root creation and move to root in the table wait until this transaction
     /// ends.
-    pub(crate) async fn roots<M: NestedSet>(&mut self, tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub(crate) async fn roots<M: NestedSet>(&mut self, tx: &mut Transaction<'_>) -> laravel::Result<()> {
         let name = format!("{}|roots", M::META.table);
         if self.named(&name).await? {
             return Ok(());
@@ -80,7 +80,7 @@ impl Locks {
     /// Makes every other write to the tree of `scope` wait until this transaction ends.
     pub(crate) async fn tree<M: NestedSet>(
         &mut self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         scope: &Scope<M>,
     ) -> laravel::Result<()> {
         let name = scope.lock_name();
@@ -118,7 +118,7 @@ impl Locks {
     /// Releases the named locks once the outermost transaction commits. When it rolls back
     /// instead, the session closes, and the server releases them.
     #[cfg_attr(not(feature = "mysql"), allow(clippy::unused_async, clippy::unused_async_trait_impl))]
-    pub(crate) async fn release_after_commit(self, tx: &AnyTransaction<'_>) -> laravel::Result<()> {
+    pub(crate) async fn release_after_commit(self, tx: &Transaction<'_>) -> laravel::Result<()> {
         #[cfg(feature = "mysql")]
         if let Some(session) = self.session {
             tx.after_commit(move || session.release()).await?;
@@ -194,7 +194,7 @@ fn is_mysql(driver: Driver) -> bool {
     matches!(driver, Driver::MySql | Driver::MariaDb)
 }
 
-async fn advisory(tx: &mut AnyTransaction<'_>, name: &str) -> laravel::Result<()> {
+async fn advisory(tx: &mut Transaction<'_>, name: &str) -> laravel::Result<()> {
     db::query!(tx, "SELECT pg_advisory_xact_lock(hashtext({name}))")
         .select()
         .await?;
@@ -218,9 +218,7 @@ mod mysql {
     use std::time::{Duration, Instant};
 
     use laravel::config::database::{ConnectionConfig, Database, Source};
-    use laravel::db::sqlx::pool::PoolConnection;
-    use laravel::db::sqlx::{self, MySql};
-    use laravel::db::{self, AnyConnection, AnyTransaction, DatabaseManager};
+    use laravel::db::{self, Connection, DatabaseManager, Transaction};
 
     use crate::node::NestedSet;
     use crate::ops::connection;
@@ -236,8 +234,12 @@ mod mysql {
     /// A session holding named locks for the writes on one transaction connection. `GET_LOCK` is
     /// re-entrant on a session, so two writes in one transaction share the locks instead of
     /// waiting for each other until the commit that would release them.
+    ///
+    /// The session is a connection of the package's pool, held by a transaction that reads no
+    /// table. Committing it returns the connection to the pool; dropping it uncommitted closes
+    /// the connection, and the server releases every lock the session holds.
     struct Shared {
-        connection: tokio::sync::Mutex<Option<PoolConnection<MySql>>>,
+        connection: tokio::sync::Mutex<Option<Transaction<'static>>>,
         /// How long `InnoDB` waits for a row lock: a lock wait gives up after as long.
         timeout: Duration,
     }
@@ -264,7 +266,7 @@ mod mysql {
     }
 
     impl Session {
-        pub(super) async fn open<M: NestedSet>(tx: &mut AnyTransaction<'_>) -> laravel::Result<Self> {
+        pub(super) async fn open<M: NestedSet>(tx: &mut Transaction<'_>) -> laravel::Result<Self> {
             let key: i64 = db::query!(tx, "SELECT CAST(CONNECTION_ID() AS SIGNED)")
                 .scalar()
                 .await?
@@ -273,10 +275,12 @@ mod mysql {
                 return Ok(Self::new(key, shared));
             }
             let pool = pool(&connection::<M>()?)?;
-            let mut session = pool.typed::<MySql>()?.acquire().await?;
-            let seconds: i64 = sqlx::query_scalar("SELECT CAST(@@innodb_lock_wait_timeout AS SIGNED)")
-                .fetch_one(&mut *session)
-                .await?;
+            let mut session = pool.begin().await?;
+            let seconds: i64 = session
+                .query("SELECT CAST(@@innodb_lock_wait_timeout AS SIGNED)")
+                .scalar()
+                .await?
+                .unwrap_or(50);
             let fresh = Arc::new(Shared {
                 connection: tokio::sync::Mutex::new(Some(session)),
                 timeout: Duration::from_secs(u64::try_from(seconds).unwrap_or(50)),
@@ -315,9 +319,10 @@ mod mysql {
                     let Some(connection) = connection.as_mut() else {
                         return Err(laravel::Error::msg("The nested set lock session closed."));
                     };
-                    sqlx::query_scalar("SELECT GET_LOCK(CONCAT('nestedset:', SHA1(?)), 0)")
+                    connection
+                        .query("SELECT GET_LOCK(CONCAT('nestedset:', SHA1(?)), 0)")
                         .bind(name)
-                        .fetch_one(&mut **connection)
+                        .scalar()
                         .await?
                 };
                 if locked == Some(1) {
@@ -353,10 +358,8 @@ mod mysql {
                 Ok(runtime) => drop(runtime.spawn(leave(key, shared, held))),
                 // Without a runtime, close the session: the server drops every lock it holds.
                 Err(_) => {
-                    if let Ok(mut connection) = shared.connection.try_lock()
-                        && let Some(connection) = connection.take()
-                    {
-                        drop(connection.detach());
+                    if let Ok(mut connection) = shared.connection.try_lock() {
+                        drop(connection.take());
                     }
                 }
             }
@@ -380,15 +383,14 @@ mod mysql {
                 let Some(session) = connection.as_mut() else {
                     break;
                 };
-                let released = sqlx::query("SELECT RELEASE_LOCK(CONCAT('nestedset:', SHA1(?)))")
-                    .bind(name)
-                    .execute(&mut **session)
+                let released = session
+                    .query("SELECT RELEASE_LOCK(CONCAT('nestedset:', SHA1(?)))")
+                    .bind(name.as_str())
+                    .statement()
                     .await;
                 if released.is_err() {
                     // A session that can't release closes, which releases its locks.
-                    if let Some(session) = connection.take() {
-                        drop(session.detach());
-                    }
+                    drop(connection.take());
                 }
             }
         }
@@ -407,22 +409,19 @@ mod mysql {
             }
         };
         if last {
-            let mut connection = shared.connection.lock().await;
-            if let Some(session) = connection.as_mut()
-                && sqlx::query("SELECT RELEASE_ALL_LOCKS()")
-                    .execute(&mut **session)
-                    .await
-                    .is_err()
-                && let Some(session) = connection.take()
+            let session = shared.connection.lock().await.take();
+            if let Some(mut session) = session
+                && session.query("SELECT RELEASE_ALL_LOCKS()").statement().await.is_ok()
             {
-                drop(session.detach());
+                // Back to the pool. A session that fails here closes, which releases its locks.
+                let _ = session.commit().await;
             }
         }
     }
 
     /// The package's pool for the database `connection` points at.
-    fn pool(connection: &AnyConnection) -> laravel::Result<AnyConnection> {
-        static POOLS: OnceLock<Mutex<HashMap<String, AnyConnection>>> = OnceLock::new();
+    fn pool(connection: &Connection) -> laravel::Result<Connection> {
+        static POOLS: OnceLock<Mutex<HashMap<String, Connection>>> = OnceLock::new();
         let configuration = connection.configuration();
         let key = match &configuration.source {
             Source::Url(url) => url.clone(),
