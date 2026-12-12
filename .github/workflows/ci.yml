@@ -7,12 +7,16 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # No debug info: test binaries link much faster without it, and a failing test still names
+  # its file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99"
@@ -44,7 +48,7 @@ jobs:
       NESTEDSET_TEST_POSTGRES_URL: postgres://postgres:secret@127.0.0.1:5432/postgres
       NESTEDSET_TEST_MYSQL_URL: mysql://root:secret@127.0.0.1:3306/nestedset
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99"
