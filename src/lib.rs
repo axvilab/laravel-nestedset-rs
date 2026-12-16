@@ -67,7 +67,8 @@
 //!
 //! [`IntoTree::into_tree`] nests a query's result into [`TreeNode`]s for JSON and templates, and
 //! [`Scope`] keeps several trees in one table. Every write locks its tree, so concurrent writers
-//! take turns. See the [README](https://github.com/axvilab/laravel-nestedset-rs) for the guide.
+//! take turns. The guide is in the
+//! [documentation](https://github.com/axvilab/laravel-nestedset-rs/blob/main/docs/index.md).
 
 mod arrange;
 mod chain;
