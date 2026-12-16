@@ -4,6 +4,13 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-17
+
+### Changed
+
+- The documentation is in pages, in `docs/`, and the README is a short start. A test checks the code
+  they show.
+
 ## [0.5.0] - 2026-12-16
 
 ### Changed
