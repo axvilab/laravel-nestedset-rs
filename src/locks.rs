@@ -1,13 +1,13 @@
 //! The locks a write holds on its tree until its transaction ends.
 //!
-//! PostgreSQL takes transaction-scoped advisory locks and SQLite has one writer at a time. MySQL
-//! and MariaDB have neither, and their row locks in REPEATABLE READ also lock the gaps of the
-//! index next to a tree, so writers in neighbouring trees deadlock. There a write takes a named
-//! lock per tree with `GET_LOCK`, on a session of the package's own small pool, and releases it
-//! once the outermost transaction commits; its reads and writes then go by primary key, which
-//! locks rows without gaps.
+//! PostgreSQL takes transaction-scoped advisory locks, and on SQLite Laravel starts a transaction
+//! as the database's one writer. MySQL and MariaDB have neither, and their row locks in REPEATABLE
+//! READ also lock the gaps of the index next to a tree, so writers in neighbouring trees deadlock.
+//! There a write takes a named lock per tree with `GET_LOCK`, on a session of the package's own
+//! small pool, and releases it once the outermost transaction commits; its reads and writes then
+//! go by primary key, which locks rows without gaps.
 
-use laravel::db::{self, Builder, Condition, Driver, Transaction, Values, col};
+use laravel::db::{self, Builder, Condition, Driver, Transaction, Values};
 use laravel::model::__query;
 
 use crate::node::NestedSet;
@@ -73,7 +73,8 @@ impl Locks {
                 __query::<M>().filter(M::where_root()).lock_for_update().get().await?;
                 Ok(())
             }
-            Driver::Sqlite => take_write_lock::<M>().await,
+            // The transaction started as the database's one writer.
+            Driver::Sqlite => Ok(()),
         }
     }
 
@@ -99,7 +100,8 @@ impl Locks {
                     .await?;
                 Ok(())
             }
-            Driver::Sqlite => take_write_lock::<M>().await,
+            // The transaction started as the database's one writer.
+            Driver::Sqlite => Ok(()),
         }
     }
 
@@ -197,16 +199,6 @@ fn is_mysql(driver: Driver) -> bool {
 async fn advisory(tx: &mut Transaction<'_>, name: &str) -> laravel::Result<()> {
     db::query!(tx, "SELECT pg_advisory_xact_lock(hashtext({name}))")
         .select()
-        .await?;
-    Ok(())
-}
-
-/// SQLite has one writer at a time: take the write lock now, before reading any bound.
-async fn take_write_lock<M: NestedSet>() -> laravel::Result<()> {
-    let name = M::lft_column().name();
-    __query::<M>()
-        .filter(db::raw!("1 = 0"))
-        .update_values(Values::new().set(name, col(name)))
         .await?;
     Ok(())
 }
