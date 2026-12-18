@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/axvilab/laravel-nestedset-rs/main/assets/logo.png" alt="laravel-nestedset" width="128">
+</p>
+
 # laravel-nestedset
 
 [![Crates.io](https://img.shields.io/crates/v/laravel-nestedset.svg)](https://crates.io/crates/laravel-nestedset)
