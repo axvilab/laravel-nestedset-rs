@@ -35,7 +35,7 @@ phones.append_to(&laptops).await?;
 
 ```toml
 [dependencies]
-laravel-nestedset = "0.5"
+laravel-nestedset = "0.6"
 ```
 
 On MySQL and MariaDB add `features = ["mysql"]`. Then add the columns in a migration:
