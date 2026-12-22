@@ -6,17 +6,17 @@ order: 1
 
 # Installation
 
-You need Laravel Rust 0.4 and Rust 1.99 or later.
+You need Laravel Rust 0.5 and Rust 1.99 or later.
 
 ```toml
 [dependencies]
-laravel-nestedset = "0.5"
+laravel-nestedset = "0.6"
 ```
 
 It uses the database driver your application has on `laravel-rust`. On MySQL and MariaDB turn on one feature more:
 
 ```toml
-laravel-nestedset = { version = "0.5", features = ["mysql"] }
+laravel-nestedset = { version = "0.6", features = ["mysql"] }
 ```
 
 With it, people who change neighbouring trees at the same moment don't stop each other. [Why](../reference/concurrency.md).

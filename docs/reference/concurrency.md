@@ -21,7 +21,7 @@ unless `create_root_in` names their tree.
 ## MySQL and MariaDB
 
 ```toml
-laravel-nestedset = { version = "0.5", features = ["mysql"] }
+laravel-nestedset = { version = "0.6", features = ["mysql"] }
 ```
 
 MySQL's row locks also cover the space beside a tree, so people writing in two neighbouring trees could stop each other with
